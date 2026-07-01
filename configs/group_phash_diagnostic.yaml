@@ -1,0 +1,41 @@
+# Leakage diagnostic: identical perceptual-hash templates cannot cross folds.
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 224
+  num_workers: 4
+  split_method: stratified_group
+  group_csv: outputs/shared/train_perceptual_hashes.csv
+  group_column: phash
+  group_n_splits: 5
+  group_fold: 0
+
+model:
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  num_classes: 1
+  weights_cache_dir: outputs/shared/model_cache
+
+train:
+  epochs: 1
+  batch_size: 32
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  validation_fraction: 0.2
+  device: cuda
+  amp: true
+  log_interval: 100
+  max_train_batches: null
+  max_validation_batches: null
+
+inference:
+  batch_size: 32
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+
+output:
+  root: outputs
+  experiment_name: group_phash_diagnostic

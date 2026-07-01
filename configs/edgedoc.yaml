@@ -1,0 +1,46 @@
+seed: 42
+
+data:
+  train_csv: data/train_labels.csv
+  train_dir: data/train/train
+  test_dir: data/public_test/public_test
+  sample_submission: data/sample_submission.csv
+  train_cache: outputs/edgedoc/cache/train
+  test_cache: outputs/edgedoc/cache/test
+  num_workers: 4
+
+noiseprint:
+  source_dir: Trufor/repo/TruFor-main/TruFor_train_test
+  weights: Trufor/repo/TruFor-main/TruFor_train_test/pretrained_models/noiseprint++/noiseprint++.th
+  existing_dirs:
+    - outputs/trufor/noiseprint_only
+  channel: 0
+  amp: false
+
+cache:
+  compressed: false
+  index_flush_every: 5000
+
+model:
+  backbone: edgenext_xx_small
+  pretrained: true
+  dropout: 0.0
+
+train:
+  image_size: 512
+  validation_fraction: 0.2
+  batch_size: 8
+  epochs: 20
+  learning_rate: 0.0003
+  weight_decay: 0.0005
+  patience: 5
+  use_pos_weight: true
+  amp: true
+
+inference:
+  batch_size: 16
+  amp: true
+  private_fill_value: 0.0
+
+output:
+  root: outputs/edgedoc

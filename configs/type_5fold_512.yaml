@@ -1,0 +1,46 @@
+# 512x512 leave-one-type-out training with effective batch size 64.
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  # 512 batches make worker shared-memory tensors much larger. Four workers
+  # exhausted the Windows page-file budget during the integration test.
+  num_workers: 2
+  persistent_workers: true
+  prefetch_factor: 1
+  split_method: leave_one_type_out
+  type_column: type
+
+model:
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  num_classes: 1
+  weights_cache_dir: outputs/shared/model_cache
+
+train:
+  epochs: 1
+  max_steps: 3000
+  validation_interval_steps: 100
+  batch_size: 32
+  gradient_accumulation_steps: 2
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  scheduler: constant
+  validation_fraction: 0.2
+  device: cuda
+  amp: true
+  log_interval: 100
+  max_train_batches: null
+  max_validation_batches: null
+
+inference:
+  batch_size: 32
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+
+output:
+  root: outputs
+  experiment_name: type_5fold_512

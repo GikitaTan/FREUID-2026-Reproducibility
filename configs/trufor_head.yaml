@@ -1,0 +1,33 @@
+seed: 42
+
+data:
+  train_csv: data/train_labels.csv
+  train_dir: data/train/train
+  test_dir: data/public_test/public_test
+  sample_submission: data/sample_submission.csv
+  image_size: 384
+  num_workers: 4
+
+model:
+  source_dir: Trufor/repo/TruFor-main/TruFor_train_test
+  weights: Trufor/weights_bundle/weights/trufor.pth.tar
+
+features:
+  batch_size: 8
+  flush_every: 250
+  amp: false
+
+train:
+  folds: 5
+  batch_size: 1024
+  epochs: 100
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  patience: 15
+  use_pos_weight: true
+
+inference:
+  private_fill_value: 0.0
+
+output:
+  root: outputs/trufor_head

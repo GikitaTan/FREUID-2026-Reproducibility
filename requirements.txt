@@ -1,0 +1,20 @@
+# Install a PyTorch build compatible with the local CUDA version when needed.
+torch
+torchvision
+timm
+
+# Data, image processing, metrics, and configuration.
+numpy
+pandas
+Pillow
+opencv-python-headless
+scikit-learn
+PyYAML
+yacs
+tqdm
+
+# Optional exploration and augmentation dependencies used by future work.
+matplotlib
+seaborn
+albumentations
+jupyter

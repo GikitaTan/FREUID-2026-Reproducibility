@@ -1,0 +1,50 @@
+# Leave one complete document type out in each of five folds.
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 224
+  # Match the original successful 224px five-fold runs. Four persistent
+  # workers per loader can exceed the Windows commit limit when validation
+  # workers spawn alongside the training workers (WinError 1455).
+  num_workers: 2
+  persistent_workers: false
+  prefetch_factor: 1
+  split_method: leave_one_type_out
+  type_column: type
+
+model:
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  num_classes: 1
+  weights_cache_dir: outputs/shared/model_cache
+
+train:
+  # Step-driven training: evaluate the complete held-out type every 100 steps.
+  # The original five folds stopped at step 3000. Resume each existing run
+  # for 6000 additional optimizer steps, ending at step 9000.
+  epochs: 1
+  max_steps: 9000
+  validation_interval_steps: 100
+  batch_size: 64
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  # Keep the same constant LR used by the successful 3000-step 224px run.
+  scheduler: constant
+  validation_fraction: 0.2
+  device: cuda
+  amp: true
+  log_interval: 100
+  max_train_batches: null
+  max_validation_batches: null
+
+inference:
+  batch_size: 64
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+
+output:
+  root: outputs
+  experiment_name: type_5fold

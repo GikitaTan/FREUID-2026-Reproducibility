@@ -1,0 +1,40 @@
+# Raw competition data is large and must remain local.
+data/
+
+# Generated artifacts.
+outputs/
+outputs/runs/
+outputs/cv/
+outputs/shared/model_cache/
+outputs/shared/data_audit.json
+outputs/shared/*.log
+outputs/shared/*.csv
+outputs/shared/*.jpg
+outputs/shared/*.json
+outputs/shared/validation_audits/
+outputs/shared/validation_audits*/
+
+# External papers, source bundles, model weights, and generated arrays.
+EdgeDoc/
+Trufor/
+*.pdf
+*.zip
+*.pth
+*.pth.tar
+*.pt
+*.npy
+*.npz
+
+# Python and notebook caches.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.uv-cache/
+
+# Local environments and editor state.
+.venv/
+venv/
+.env
+.idea/
+.vscode/

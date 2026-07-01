@@ -1,0 +1,38 @@
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  num_workers: 4
+  input_mode: rgb
+  augmentation: weak
+
+model:
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  in_chans: 3
+  num_classes: 1
+  weights_cache_dir: outputs/shared/model_cache
+
+train:
+  epochs: 20
+  batch_size: 8
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  validation_fraction: 0.2
+  device: auto
+  amp: true
+  log_interval: 200
+  max_train_batches: null
+  max_validation_batches: null
+
+inference:
+  batch_size: 8
+  device: auto
+  amp: true
+  private_fill_value: 0.0
+
+output:
+  root: outputs
+  experiment_name: convnext_rgb_512_weak
