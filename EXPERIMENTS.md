@@ -302,10 +302,13 @@
 - checkpoint：
   - best：`outputs/runs/convnext_rgb_highres_patch_mil_v1/checkpoints/best.pt`
   - last：`outputs/runs/convnext_rgb_highres_patch_mil_v1/checkpoints/last.pt`
-- debug 输出：`outputs/runs/convnext_rgb_highres_patch_mil_v1/validation_debug.csv`，包含 `image_id/final_prob/local_mil_prob/global_prob/r1_prob...r6_prob`
+- debug 输出：
+  - validation：`outputs/runs/convnext_rgb_highres_patch_mil_v1/validation_debug.csv`，包含 `image_id/final_prob/local_mil_prob/global_prob/r1_prob...r6_prob`
+  - public test：`outputs/runs/convnext_rgb_highres_patch_mil_v1/predictions/public_debug.csv`
 - public LB 分数：
-- submission：
-- 结论：高分辨率 patch MIL 管线已跑通，最终本地 FREUID 接近 512 strong baseline 但未达到其 0.0；相比 step 2000，step 4000/6000 说明模型能较快学到局部区域线索。下一步应跑 public 推理提交，重点比较 public LB 是否优于 512 strong；若 public 不佳，再尝试 `topk_mean` pooling、冻结/低学习率 backbone 或更强退化增强。
+- submission：`outputs/runs/convnext_rgb_highres_patch_mil_v1/predictions/submission.csv`
+- submission 校验：142,818 行；ID 顺序与 sample 一致；NaN 0；越界 0；public 7,821 行预测；private 134,997 行填 0
+- 结论：高分辨率 patch MIL 管线已跑通，最终本地 FREUID 接近 512 strong baseline 但未达到其 0.0；相比 step 2000，step 4000/6000 说明模型能较快学到局部区域线索。已生成 public 推理提交，下一步重点比较 public LB 是否优于 512 strong；若 public 不佳，再尝试 `topk_mean` pooling、冻结/低学习率 backbone 或更强退化增强。
 
 ---
 
