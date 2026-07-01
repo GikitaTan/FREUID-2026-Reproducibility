@@ -11,6 +11,7 @@ import platform
 import time
 from typing import Any
 
+import pandas as pd
 import torch
 from torch import nn
 from torch.optim import AdamW
@@ -18,7 +19,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
 
 from .dataset import build_train_validation_loaders
 from .metrics import compute_binary_metrics, compute_freuid_score
-from .model import build_convnext_tiny
+from .model import build_model_from_config
 from .utils import (
     append_jsonl,
     build_logger,
@@ -70,6 +71,7 @@ def build_data_pipeline(config: dict[str, Any]) -> tuple[Any, Any]:
         float(value)
         for value in data_config.get("green_noise_std", (0.25, 1.0))
     )
+    highres_config = data_config.get("highres", {})
     return build_train_validation_loaders(
         csv_path=data_config.get("train_csv", "data/train_labels.csv"),
         data_root=data_config.get("root", "data"),
@@ -94,6 +96,10 @@ def build_data_pipeline(config: dict[str, Any]) -> tuple[Any, Any]:
         green_noise_mean=green_noise_mean,  # type: ignore[arg-type]
         green_noise_std=green_noise_std,  # type: ignore[arg-type]
         augmentation=str(data_config.get("augmentation", "weak")),
+        highres_canvas_width=int(highres_config.get("canvas_width", 1536)),
+        highres_canvas_height=int(highres_config.get("canvas_height", 960)),
+        patch_rows=int(highres_config.get("patch_rows", 2)),
+        patch_columns=int(highres_config.get("patch_columns", 3)),
     )
 
 
@@ -147,6 +153,38 @@ def limit_reached(batch_index: int, maximum_batches: int | None) -> bool:
     return maximum_batches is not None and batch_index >= maximum_batches
 
 
+def extract_image_logits(output: Any) -> torch.Tensor:
+    """Extract image-level logits from legacy tensors or rich model outputs."""
+
+    if isinstance(output, torch.Tensor):
+        logits = output
+    elif isinstance(output, dict):
+        if "image_logits" in output:
+            logits = output["image_logits"]
+        elif "logits" in output:
+            logits = output["logits"]
+        else:
+            raise KeyError("Model output dict has no image_logits/logits key")
+    else:
+        raise TypeError(f"Unsupported model output type: {type(output)!r}")
+
+    if logits.ndim == 2 and logits.shape[1] == 1:
+        logits = logits.squeeze(1)
+    if logits.ndim != 1:
+        raise ValueError(f"Expected image logits shape [B], got {tuple(logits.shape)}")
+    return logits
+
+
+def forward_image_logits(
+    model: nn.Module,
+    images: torch.Tensor,
+) -> tuple[torch.Tensor, Any]:
+    """Run a model and return image-level logits plus the raw output."""
+
+    output = model(images)
+    return extract_image_logits(output), output
+
+
 def train_one_epoch(
     model: nn.Module,
     loader: Any,
@@ -175,7 +213,7 @@ def train_one_epoch(
         optimizer.zero_grad(set_to_none=True)
 
         with autocast_context(device, amp_enabled):
-            logits = model(images).squeeze(1)
+            logits, _ = forward_image_logits(model, images)
             loss = criterion(logits, targets)
 
         scaler.scale(loss).backward()
@@ -217,6 +255,7 @@ def validate(
     device: torch.device,
     amp_enabled: bool,
     maximum_batches: int | None = None,
+    debug_output_path: Path | None = None,
 ) -> dict[str, float]:
     """Evaluate loss and fraud-detection metrics."""
 
@@ -225,6 +264,7 @@ def validate(
     total_samples = 0
     all_targets: list[float] = []
     all_scores: list[float] = []
+    debug_rows: list[dict[str, Any]] = []
 
     for batch_index, batch in enumerate(loader):
         if limit_reached(batch_index, maximum_batches):
@@ -233,7 +273,7 @@ def validate(
         images = batch["image"].to(device, non_blocking=True)
         targets = batch["label"].to(device, non_blocking=True)
         with autocast_context(device, amp_enabled):
-            logits = model(images).squeeze(1)
+            logits, raw_output = forward_image_logits(model, images)
             loss = criterion(logits, targets)
 
         # Ranking metrics are invariant to sigmoid. Raw FP32 logits avoid the
@@ -244,6 +284,41 @@ def validate(
         total_samples += batch_size
         all_targets.extend(targets.cpu().tolist())
         all_scores.extend(scores.cpu().tolist())
+        if debug_output_path is not None:
+            probabilities = torch.sigmoid(scores).cpu()
+            image_ids = list(batch["id"])
+            local_probs = probabilities
+            global_probs = probabilities
+            region_probs = None
+            if isinstance(raw_output, dict):
+                local_probs = (
+                    raw_output.get("local_mil_probs", probabilities)
+                    .detach()
+                    .float()
+                    .cpu()
+                )
+                global_probs = (
+                    raw_output.get("global_probs", probabilities)
+                    .detach()
+                    .float()
+                    .cpu()
+                )
+                if "region_probs" in raw_output:
+                    region_probs = raw_output["region_probs"].detach().float().cpu()
+            for row_index, image_id in enumerate(image_ids):
+                row: dict[str, Any] = {
+                    "image_id": image_id,
+                    "target": float(targets[row_index].detach().cpu()),
+                    "final_prob": float(probabilities[row_index]),
+                    "local_mil_prob": float(local_probs[row_index]),
+                    "global_prob": float(global_probs[row_index]),
+                }
+                if region_probs is not None:
+                    for region_index in range(region_probs.shape[1]):
+                        row[f"r{region_index + 1}_prob"] = float(
+                            region_probs[row_index, region_index]
+                        )
+                debug_rows.append(row)
 
     if total_samples == 0:
         raise RuntimeError("Validation loader produced no samples")
@@ -263,6 +338,9 @@ def validate(
                 "threshold": float("nan"),
             }
         )
+    if debug_output_path is not None:
+        debug_output_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(debug_rows).to_csv(debug_output_path, index=False)
     return results
 
 
@@ -308,18 +386,7 @@ def train(
     )
 
     model_config = config.get("model", {})
-    model = build_convnext_tiny(
-        model_name=str(
-            model_config.get("name", "convnext_tiny.fb_in1k")
-        ),
-        pretrained=bool(model_config.get("pretrained", True)),
-        in_chans=int(model_config.get("in_chans", 3)),
-        num_classes=int(model_config.get("num_classes", 1)),
-        weights_cache_dir=model_config.get(
-            "weights_cache_dir",
-            "outputs/shared/model_cache",
-        ),
-    )
+    model = build_model_from_config(model_config)
     train_config = config.get("train", {})
     device = select_device(str(train_config.get("device", "auto")))
     model.to(device)
@@ -495,7 +562,7 @@ def train(
                 images = batch["image"].to(device, non_blocking=True)
                 targets = batch["label"].to(device, non_blocking=True)
                 with autocast_context(device, amp_enabled):
-                    logits = model(images).squeeze(1)
+                    logits, _ = forward_image_logits(model, images)
                     loss = criterion(logits, targets)
                     scaled_loss = loss / gradient_accumulation_steps
                 scaler.scale(scaled_loss).backward()
@@ -533,6 +600,11 @@ def train(
                 device=device,
                 amp_enabled=amp_enabled,
                 maximum_batches=max_validation_batches,
+                debug_output_path=(
+                    run_paths.root / "validation_debug.csv"
+                    if bool(train_config.get("save_validation_debug", False))
+                    else None
+                ),
             )
             interval_seconds = time.perf_counter() - interval_start
             step_record = {
@@ -622,6 +694,11 @@ def train(
             device=device,
             amp_enabled=amp_enabled,
             maximum_batches=max_validation_batches,
+            debug_output_path=(
+                run_paths.root / "validation_debug.csv"
+                if bool(train_config.get("save_validation_debug", False))
+                else None
+            ),
         )
         epoch_learning_rate = optimizer.param_groups[0]["lr"]
 

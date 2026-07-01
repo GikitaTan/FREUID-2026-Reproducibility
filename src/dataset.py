@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageOps
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
@@ -194,6 +194,134 @@ class CachedGreenNoiseDataset(Dataset):
         return item
 
 
+def letterbox_image(
+    image: Image.Image,
+    size: tuple[int, int],
+    fill: tuple[int, int, int] = (255, 255, 255),
+) -> Image.Image:
+    """Resize an image into a fixed canvas while preserving aspect ratio."""
+
+    target_width, target_height = size
+    resized = ImageOps.contain(
+        image,
+        (target_width, target_height),
+        method=Image.Resampling.BILINEAR,
+    )
+    canvas = Image.new("RGB", (target_width, target_height), fill)
+    offset = (
+        (target_width - resized.width) // 2,
+        (target_height - resized.height) // 2,
+    )
+    canvas.paste(resized, offset)
+    return canvas
+
+
+class HighresPatchTransform:
+    """Transform an identity image into six fixed high-resolution patches."""
+
+    def __init__(
+        self,
+        training: bool,
+        augmentation: str = "weak",
+        canvas_size: tuple[int, int] = (1536, 960),
+        patch_grid: tuple[int, int] = (2, 3),
+    ) -> None:
+        from torchvision import transforms
+        from torchvision.transforms import InterpolationMode
+
+        if augmentation not in {"none", "weak", "strong"}:
+            raise ValueError(f"Unknown augmentation level: {augmentation}")
+
+        operations: list[Callable[..., Any]] = []
+        if training and augmentation == "strong":
+            operations.extend(
+                [
+                    transforms.RandomApply(
+                        [
+                            transforms.RandomAffine(
+                                degrees=3,
+                                translate=(0.02, 0.02),
+                                scale=(0.96, 1.04),
+                                shear=1.5,
+                                interpolation=InterpolationMode.BILINEAR,
+                                fill=255,
+                            )
+                        ],
+                        p=0.30,
+                    ),
+                    transforms.RandomPerspective(
+                        distortion_scale=0.05,
+                        p=0.20,
+                        interpolation=InterpolationMode.BILINEAR,
+                        fill=255,
+                    ),
+                    transforms.RandomApply(
+                        [
+                            transforms.ColorJitter(
+                                brightness=0.30,
+                                contrast=0.30,
+                                saturation=0.18,
+                                hue=0.035,
+                            )
+                        ],
+                        p=0.75,
+                    ),
+                    transforms.RandomApply([transforms.RandomAutocontrast()], p=0.20),
+                    transforms.RandomApply(
+                        [transforms.RandomAdjustSharpness(1.7)],
+                        p=0.20,
+                    ),
+                    transforms.RandomApply(
+                        [transforms.GaussianBlur(kernel_size=3)],
+                        p=0.12,
+                    ),
+                    transforms.RandomGrayscale(p=0.05),
+                ]
+            )
+        elif training and augmentation == "weak":
+            operations.append(
+                transforms.ColorJitter(
+                    brightness=0.1,
+                    contrast=0.1,
+                    saturation=0.05,
+                    hue=0.02,
+                )
+            )
+
+        self.preprocess = transforms.Compose(operations) if operations else None
+        self.canvas_size = canvas_size
+        self.patch_grid = patch_grid
+        self.to_tensor = transforms.ToTensor()
+        self.normalize = transforms.Normalize(
+            mean=(0.485, 0.456, 0.406),
+            std=(0.229, 0.224, 0.225),
+        )
+
+    def __call__(self, image: Image.Image) -> torch.Tensor:
+        if self.preprocess is not None:
+            image = self.preprocess(image)
+        image = letterbox_image(image, self.canvas_size)
+
+        rows, columns = self.patch_grid
+        patch_width = self.canvas_size[0] // columns
+        patch_height = self.canvas_size[1] // rows
+        patches: list[torch.Tensor] = []
+        for row in range(rows):
+            for column in range(columns):
+                left = column * patch_width
+                upper = row * patch_height
+                patch = image.crop(
+                    (
+                        left,
+                        upper,
+                        left + patch_width,
+                        upper + patch_height,
+                    )
+                )
+                patches.append(self.normalize(self.to_tensor(patch)))
+        return torch.stack(patches, dim=0)
+
+
 def build_transforms(
     image_size: int,
     training: bool,
@@ -282,6 +410,22 @@ def build_transforms(
         ]
     )
     return transforms.Compose(operations)
+
+
+def build_highres_patch_transforms(
+    training: bool,
+    augmentation: str = "weak",
+    canvas_size: tuple[int, int] = (1536, 960),
+    patch_grid: tuple[int, int] = (2, 3),
+) -> ImageTransform:
+    """Build transforms for the 1536x960 -> 6 patch MIL input mode."""
+
+    return HighresPatchTransform(
+        training=training,
+        augmentation=augmentation,
+        canvas_size=canvas_size,
+        patch_grid=patch_grid,
+    )
 
 
 def stratified_train_validation_split(
@@ -441,6 +585,10 @@ def build_train_validation_loaders(
     green_noise_mean: tuple[float, float] = (0.5, 0.0),
     green_noise_std: tuple[float, float] = (0.25, 1.0),
     augmentation: str = "weak",
+    highres_canvas_width: int = 1536,
+    highres_canvas_height: int = 960,
+    patch_rows: int = 2,
+    patch_columns: int = 3,
 ) -> tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader]:
     """Build the first reproducible train and validation DataLoaders."""
 
@@ -501,6 +649,27 @@ def build_train_validation_loaders(
                 image_size,
                 training=False,
                 augmentation="none",
+            ),
+        )
+    elif input_mode == "highres_patch":
+        train_dataset = FREUIDDataset(
+            frame=split.train,
+            data_root=data_root,
+            transform=build_highres_patch_transforms(
+                training=True,
+                augmentation=augmentation,
+                canvas_size=(highres_canvas_width, highres_canvas_height),
+                patch_grid=(patch_rows, patch_columns),
+            ),
+        )
+        validation_dataset = FREUIDDataset(
+            frame=split.validation,
+            data_root=data_root,
+            transform=build_highres_patch_transforms(
+                training=False,
+                augmentation="none",
+                canvas_size=(highres_canvas_width, highres_canvas_height),
+                patch_grid=(patch_rows, patch_columns),
             ),
         )
     elif input_mode == "green_noise_cache":

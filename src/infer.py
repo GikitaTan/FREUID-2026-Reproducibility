@@ -10,9 +10,14 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
-from .dataset import CachedGreenNoiseDataset, FREUIDDataset, build_transforms
-from .model import build_convnext_tiny
-from .train import autocast_context, select_device
+from .dataset import (
+    CachedGreenNoiseDataset,
+    FREUIDDataset,
+    build_highres_patch_transforms,
+    build_transforms,
+)
+from .model import build_model_from_config
+from .train import autocast_context, extract_image_logits, select_device
 from .utils import (
     build_logger,
     ensure_dir,
@@ -98,6 +103,25 @@ def build_public_dataset(
             frame=frame,
             data_root=data_root,
             transform=build_transforms(image_size, training=False),
+            label_column=None,
+        )
+    if input_mode == "highres_patch":
+        highres_config = data_config.get("highres", {})
+        return FREUIDDataset(
+            frame=frame,
+            data_root=data_root,
+            transform=build_highres_patch_transforms(
+                training=False,
+                augmentation="none",
+                canvas_size=(
+                    int(highres_config.get("canvas_width", 1536)),
+                    int(highres_config.get("canvas_height", 960)),
+                ),
+                patch_grid=(
+                    int(highres_config.get("patch_rows", 2)),
+                    int(highres_config.get("patch_columns", 3)),
+                ),
+            ),
             label_column=None,
         )
     if input_mode == "green_noise_cache":
@@ -191,18 +215,7 @@ def run_inference(
     amp_enabled = bool(
         inference_config.get("amp", train_config.get("amp", True))
     )
-    model = build_convnext_tiny(
-        model_name=str(
-            model_config.get("name", "convnext_tiny.fb_in1k")
-        ),
-        pretrained=False,
-        in_chans=int(model_config.get("in_chans", 3)),
-        num_classes=int(model_config.get("num_classes", 1)),
-        weights_cache_dir=model_config.get(
-            "weights_cache_dir",
-            "outputs/shared/model_cache",
-        ),
-    )
+    model = build_model_from_config(model_config, pretrained_override=False)
     model.load_state_dict(checkpoint["model"])
     model.to(device)
     model.eval()
@@ -217,17 +230,44 @@ def run_inference(
 
     prediction_ids: list[str] = []
     prediction_scores: list[float] = []
+    debug_rows: list[dict[str, Any]] = []
     with torch.inference_mode():
         for batch_index, batch in enumerate(loader):
             if maximum_batches is not None and batch_index >= maximum_batches:
                 break
             images = batch["image"].to(device, non_blocking=True)
             with autocast_context(device, amp_enabled):
-                logits = model(images).squeeze(1)
+                raw_output = model(images)
+                logits = extract_image_logits(raw_output)
+            probabilities = torch.sigmoid(logits.float()).cpu()
             prediction_ids.extend(batch["id"])
-            prediction_scores.extend(
-                torch.sigmoid(logits.float()).cpu().tolist()
-            )
+            prediction_scores.extend(probabilities.tolist())
+            if isinstance(raw_output, dict) and "region_probs" in raw_output:
+                local_probs = (
+                    raw_output.get("local_mil_probs", probabilities)
+                    .detach()
+                    .float()
+                    .cpu()
+                )
+                global_probs = (
+                    raw_output.get("global_probs", probabilities)
+                    .detach()
+                    .float()
+                    .cpu()
+                )
+                region_probs = raw_output["region_probs"].detach().float().cpu()
+                for row_index, image_id in enumerate(batch["id"]):
+                    row: dict[str, Any] = {
+                        "image_id": image_id,
+                        "final_prob": float(probabilities[row_index]),
+                        "local_mil_prob": float(local_probs[row_index]),
+                        "global_prob": float(global_probs[row_index]),
+                    }
+                    for region_index in range(region_probs.shape[1]):
+                        row[f"r{region_index + 1}_prob"] = float(
+                            region_probs[row_index, region_index]
+                        )
+                    debug_rows.append(row)
 
     public_predictions = pd.DataFrame(
         {"id": prediction_ids, "label": prediction_scores}
@@ -254,6 +294,10 @@ def run_inference(
         raise RuntimeError("Submission contains missing labels")
 
     submission.to_csv(output_path, index=False)
+    if debug_rows and bool(inference_config.get("save_debug_csv", True)):
+        debug_path = output_path.with_name("public_debug.csv")
+        pd.DataFrame(debug_rows).to_csv(debug_path, index=False)
+        logger.info("Wrote highres MIL debug predictions to %s", debug_path)
     logger.info(
         "Wrote complete submission with %s rows: %s predicted public IDs, "
         "%s placeholder IDs (fill=%.6f) to %s",
