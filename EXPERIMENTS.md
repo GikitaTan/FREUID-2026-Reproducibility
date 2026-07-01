@@ -266,6 +266,49 @@
 
 ---
 
+## E009 - ConvNeXt-Tiny high-resolution patch MIL
+
+- 实验编号：E009
+- 日期：2026-07-02
+- run：`outputs/runs/convnext_rgb_highres_patch_mil_v1/`
+- config：`configs/convnext_rgb_highres_patch_mil.yaml`
+- 模型：ConvNeXt-Tiny shared backbone + RegionMILModel
+- 输入尺寸：原图 letterbox/resize 到 1536 x 960，再切成 3 列 x 2 行 6 个 patch，每个 patch 为 512 x 480
+- patch 顺序：r1 r2 r3 / r4 r5 r6；r1、r4 为 portrait-related regions；r2、r3、r5、r6 为 text-related regions
+- loss：BCEWithLogitsLoss（image-level logit）
+- optimizer：AdamW
+- learning rate：1e-4，CosineAnnealingLR，6000 steps 后衰减到 0
+- batch size：2
+- augmentation：`strong` highres patch 版。训练端先对整图做轻仿射、轻透视、ColorJitter、自适应对比度、锐化、GaussianBlur、随机灰度，再 letterbox 到 1536 x 960 并切 6 patch；验证端只做 letterbox + 切 patch + ImageNet Normalize。
+- validation split：
+  - seed=42
+  - 按默认 stratified split
+  - train 55,481 / validation 13,871
+- MIL pooling：`noisy_or`
+- region heads：common head 用于所有 patch；portrait head 用于 r1/r4；text head 用 stripe pooling，4 stripes，top-k=2
+- 训练：6000 optimizer steps，每 2000 steps 完整验证一次
+- 总训练时间：约 36.0 分钟
+- local metric（best step 6000）：
+  - validation loss：0.0080594
+  - AUC：0.9996849
+  - AuDET：0.0003151
+  - APCER@1%BPCER：0.0006814
+  - FREUID：0.0004983
+  - BPCER：0.0066242
+- 中间验证：
+  - step 2000：FREUID 0.1939347，AUC 0.9115096
+  - step 4000：FREUID 0.0014527，AUC 0.9991395
+  - step 6000：FREUID 0.0004983，AUC 0.9996849
+- checkpoint：
+  - best：`outputs/runs/convnext_rgb_highres_patch_mil_v1/checkpoints/best.pt`
+  - last：`outputs/runs/convnext_rgb_highres_patch_mil_v1/checkpoints/last.pt`
+- debug 输出：`outputs/runs/convnext_rgb_highres_patch_mil_v1/validation_debug.csv`，包含 `image_id/final_prob/local_mil_prob/global_prob/r1_prob...r6_prob`
+- public LB 分数：
+- submission：
+- 结论：高分辨率 patch MIL 管线已跑通，最终本地 FREUID 接近 512 strong baseline 但未达到其 0.0；相比 step 2000，step 4000/6000 说明模型能较快学到局部区域线索。下一步应跑 public 推理提交，重点比较 public LB 是否优于 512 strong；若 public 不佳，再尝试 `topk_mean` pooling、冻结/低学习率 backbone 或更强退化增强。
+
+---
+
 ## 实验模板
 
 ```markdown
@@ -296,4 +339,3 @@
 - 结论：
 - 下一步：
 ```
-
