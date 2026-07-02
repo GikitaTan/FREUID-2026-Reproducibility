@@ -4,7 +4,7 @@ data:
   root: data
   train_csv: data/train_labels.csv
   image_size: 512
-  num_workers: 4
+  num_workers: 0
   input_mode: highres_patch
   augmentation: weak
   highres:

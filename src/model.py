@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -277,6 +278,25 @@ class RegionMILModel(nn.Module):
             return region_probs.topk(top_k, dim=1).values.mean(dim=1)
         return region_probs.max(dim=1).values
 
+    def _pool_region_logits(self, region_logits: torch.Tensor) -> torch.Tensor:
+        """Pool region logits into image logits without probability saturation."""
+
+        if self.pooling == "noisy_or":
+            log_not_attack = F.logsigmoid(-region_logits.float()).sum(dim=1)
+            log_not_attack = torch.minimum(
+                log_not_attack,
+                torch.full_like(log_not_attack, -1e-6),
+            )
+            log_attack = torch.log(-torch.expm1(log_not_attack))
+            return log_attack - log_not_attack
+        region_probs = torch.sigmoid(region_logits.float())
+        if self.pooling == "topk_mean":
+            top_k = min(self.top_k, region_probs.shape[1])
+            image_probs = region_probs.topk(top_k, dim=1).values.mean(dim=1)
+        else:
+            image_probs = region_probs.max(dim=1).values
+        return torch.logit(image_probs.clamp(1e-6, 1.0 - 1e-6))
+
     def forward(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
         if images.ndim != 5:
             raise ValueError(
@@ -313,8 +333,8 @@ class RegionMILModel(nn.Module):
         )
 
         region_probs = torch.sigmoid(region_logits.float())
-        image_probs = self._pool_region_probs(region_probs).clamp(1e-6, 1.0 - 1e-6)
-        image_logits = torch.logit(image_probs)
+        image_logits = self._pool_region_logits(region_logits)
+        image_probs = torch.sigmoid(image_logits.float())
         return {
             "image_logits": image_logits,
             "logits": image_logits,

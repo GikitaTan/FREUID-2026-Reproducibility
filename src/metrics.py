@@ -75,10 +75,16 @@ def compute_apcer_at_bpcer(
 
     apcer_values = 1.0 - true_positive_rates
     best_index = valid[np.argmin(apcer_values[valid])]
+    threshold = float(thresholds[best_index])
+    if not np.isfinite(threshold):
+        finite_scores = score_array[np.isfinite(score_array)]
+        if finite_scores.size == 0:
+            raise ValueError("All prediction scores are non-finite")
+        threshold = float(np.nextafter(finite_scores.max(), np.inf))
     return OperatingPoint(
         apcer=float(apcer_values[best_index]),
         bpcer=float(bpcer_values[best_index]),
-        threshold=float(thresholds[best_index]),
+        threshold=threshold,
     )
 
 

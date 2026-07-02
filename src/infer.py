@@ -295,7 +295,10 @@ def run_inference(
 
     submission.to_csv(output_path, index=False)
     if debug_rows and bool(inference_config.get("save_debug_csv", True)):
-        debug_path = output_path.with_name("public_debug.csv")
+        if output_path.stem == "submission":
+            debug_path = output_path.with_name("public_debug.csv")
+        else:
+            debug_path = output_path.with_name(f"{output_path.stem}_debug.csv")
         pd.DataFrame(debug_rows).to_csv(debug_path, index=False)
         logger.info("Wrote highres MIL debug predictions to %s", debug_path)
     logger.info(

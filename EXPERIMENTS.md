@@ -312,6 +312,53 @@
 
 ---
 
+## E010 - ConvNeXt-Tiny high-resolution patch MIL weak augmentation 20ep
+
+- 实验编号：E010
+- 日期：2026-07-02
+- run：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/`
+- config：`configs/convnext_rgb_highres_patch_mil_weak_20ep.yaml`
+- 模型：ConvNeXt-Tiny shared backbone + RegionMILModel
+- 输入尺寸：原图 letterbox/resize 到 1536 x 960，再切成 3 列 x 2 行 6 个 patch，每个 patch 为 512 x 480
+- loss：BCEWithLogitsLoss（image-level logit）
+- optimizer：AdamW
+- learning rate：1e-4，CosineAnnealingLR
+- batch size：2
+- augmentation：`weak` highres patch 版。训练端对整图做轻 `ColorJitter(0.1, 0.1, 0.05, 0.02)`，再 letterbox 到 1536 x 960 并切 6 patch；验证/推理端只做 letterbox + 切 patch + ImageNet Normalize。
+- validation split：
+  - seed=42
+  - 按默认 stratified split
+  - train 55,481 / validation 13,871
+- MIL pooling：`noisy_or`
+- region heads：common head 用于所有 patch；portrait head 用于 r1/r4；text head 用 stripe pooling，4 stripes，top-k=2
+- 训练计划：20 epochs
+- 实际状态：训练在 epoch 8 中途因 Windows DataLoader shared-memory `WinError 1455` 中断；已将配置里的 `num_workers` 从 4 改为 0，后续 resume/rerun 避免共享内存映射错误。
+- local metric（已完成 epoch 1-7）：模型从 epoch 1 起塌缩为几乎全 attack。
+  - validation loss：7.961384
+  - AUC：0.500000
+  - AuDET：0.500000
+  - APCER@1%BPCER：1.000000
+  - FREUID：1.000000
+  - BPCER：0.000000
+- 指标/训练异常处理：
+  - 修复 `RegionMILModel` 的 `noisy_or`：不再先把 image probability clamp 后再 `logit`，改为从 region logits 用 log-domain 公式直接得到 image logits，避免概率接近 1 时负样本梯度被 clamp 截断。
+  - 修复 `APCER@1%BPCER` 的 `inf` threshold 记录：当 ROC operating point 是“阈值高于最大分数”时，写入有限阈值，避免 `metrics.jsonl` 中被 JSON 安全转换成 `null`。
+- checkpoint：
+  - best：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/checkpoints/best.pt`
+  - last：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/checkpoints/last.pt`
+- debug 输出：
+  - validation：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/validation_debug.csv`
+  - best public test：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/predictions/submission_best_debug.csv`
+  - last public test：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/predictions/submission_last_debug.csv`
+- submission：
+  - best：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/predictions/submission_best.csv`
+  - last：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_v1/predictions/submission_last.csv`
+- submission 校验：best/last 均为 142,818 行；ID 顺序与 sample 一致；NaN 0；越界 0；public 7,821 行预测；private 134,997 行填 0。
+- public 预测分布：best/last 基本相同，public mean 约 0.999999，min 约 0.995650，中位数 1.000000，说明 checkpoint 已塌缩，不建议提交。
+- 结论：weak augmentation + 旧 noisy_or probability clamp 导致 MIL image-level probability 饱和，训练失去有效负样本梯度并塌缩。代码已修复 stable noisy_or 和 threshold 记录问题；需要从修复后代码重新训练或从 last 恢复观察能否拉回。
+
+---
+
 ## 实验模板
 
 ```markdown
