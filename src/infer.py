@@ -59,6 +59,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--score-mode",
+        choices=("probability", "prob", "logit", "rank"),
+        help=(
+            "Score transform for locally available public-test IDs. Defaults "
+            "to inference.score_mode, or probability when unset."
+        ),
+    )
+    parser.add_argument(
         "--max-batches",
         type=int,
         help="Optional debug limit. The output will then be intentionally partial.",
@@ -151,6 +159,7 @@ def run_inference(
     output_path: Path | None,
     maximum_batches: int | None = None,
     private_fill_value: float | None = None,
+    score_mode: str | None = None,
 ) -> Path:
     """Predict public images and fill unreleased private IDs with a constant."""
 
@@ -184,6 +193,15 @@ def run_inference(
         )
     if not 0.0 <= private_fill_value <= 1.0:
         raise ValueError("private_fill_value must be between 0 and 1")
+    if score_mode is None:
+        score_mode = str(inference_config.get("score_mode", "probability"))
+    score_mode = score_mode.lower()
+    if score_mode == "prob":
+        score_mode = "probability"
+    if score_mode not in {"probability", "logit", "rank"}:
+        raise ValueError(
+            "score_mode must be one of: probability, prob, logit, rank"
+        )
 
     sample_submission_path = data_root / "sample_submission.csv"
     sample_submission = pd.read_csv(sample_submission_path)
@@ -222,14 +240,15 @@ def run_inference(
 
     logger.info("Checkpoint: %s", checkpoint_path)
     logger.info(
-        "Local public-test images: %s; device=%s; max_batches=%s",
+        "Local public-test images: %s; device=%s; max_batches=%s; score_mode=%s",
         len(dataset),
         device,
         maximum_batches,
+        score_mode,
     )
 
     prediction_ids: list[str] = []
-    prediction_scores: list[float] = []
+    prediction_logits: list[float] = []
     debug_rows: list[dict[str, Any]] = []
     with torch.inference_mode():
         for batch_index, batch in enumerate(loader):
@@ -239,9 +258,10 @@ def run_inference(
             with autocast_context(device, amp_enabled):
                 raw_output = model(images)
                 logits = extract_image_logits(raw_output)
-            probabilities = torch.sigmoid(logits.float()).cpu()
+            logits_cpu = logits.float().cpu()
+            probabilities = torch.sigmoid(logits_cpu)
             prediction_ids.extend(batch["id"])
-            prediction_scores.extend(probabilities.tolist())
+            prediction_logits.extend(logits_cpu.tolist())
             if isinstance(raw_output, dict) and "region_probs" in raw_output:
                 local_probs = (
                     raw_output.get("local_mil_probs", probabilities)
@@ -259,6 +279,7 @@ def run_inference(
                 for row_index, image_id in enumerate(batch["id"]):
                     row: dict[str, Any] = {
                         "image_id": image_id,
+                        "final_logit": float(logits_cpu[row_index]),
                         "final_prob": float(probabilities[row_index]),
                         "local_mil_prob": float(local_probs[row_index]),
                         "global_prob": float(global_probs[row_index]),
@@ -269,8 +290,37 @@ def run_inference(
                         )
                     debug_rows.append(row)
 
+    logit_series = pd.Series(
+        prediction_logits,
+        index=prediction_ids,
+        dtype="float64",
+    )
+    if score_mode == "probability":
+        score_series = pd.Series(
+            torch.sigmoid(
+                torch.tensor(prediction_logits, dtype=torch.float32)
+            )
+            .double()
+            .numpy(),
+            index=prediction_ids,
+            dtype="float64",
+        )
+    elif score_mode == "logit":
+        score_series = logit_series
+    else:
+        if len(logit_series) <= 1:
+            score_series = pd.Series(
+                0.0,
+                index=prediction_ids,
+                dtype="float64",
+            )
+        else:
+            score_series = (
+                logit_series.rank(method="average", ascending=True) - 1.0
+            ) / (len(logit_series) - 1.0)
+
     public_predictions = pd.DataFrame(
-        {"id": prediction_ids, "label": prediction_scores}
+        {"id": prediction_ids, "label": score_series.to_numpy(dtype=float)}
     )
     if public_predictions["id"].duplicated().any():
         raise RuntimeError("Inference produced duplicate public-test IDs")
@@ -299,7 +349,9 @@ def run_inference(
             debug_path = output_path.with_name("public_debug.csv")
         else:
             debug_path = output_path.with_name(f"{output_path.stem}_debug.csv")
-        pd.DataFrame(debug_rows).to_csv(debug_path, index=False)
+        debug_frame = pd.DataFrame(debug_rows)
+        debug_frame["output_score"] = debug_frame["image_id"].map(score_series)
+        debug_frame.to_csv(debug_path, index=False)
         logger.info("Wrote highres MIL debug predictions to %s", debug_path)
     logger.info(
         "Wrote complete submission with %s rows: %s predicted public IDs, "
@@ -327,6 +379,7 @@ def main() -> None:
         args.output,
         maximum_batches=args.max_batches,
         private_fill_value=args.private_fill_value,
+        score_mode=args.score_mode,
     )
 
 
