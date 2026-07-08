@@ -8,8 +8,10 @@
 
 - `weak`（RGB 训练）：`Resize((image_size, image_size), bilinear)`；`ColorJitter(brightness=0.1, contrast=0.1, saturation=0.05, hue=0.02)`；`ToTensor()`；`Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225))`。
 - `strong`（RGB 训练）：`RandomResizedCrop((image_size, image_size), scale=(0.78, 1.0), ratio=(0.9, 1.1), bilinear)`；`RandomApply(RandomAffine(degrees=3, translate=(0.025, 0.025), scale=(0.95, 1.05), shear=2, fill=255), p=0.35)`；`RandomPerspective(distortion_scale=0.08, p=0.25, fill=255)`；`RandomApply(ColorJitter(brightness=0.35, contrast=0.35, saturation=0.2, hue=0.04), p=0.8)`；`RandomApply(RandomAutocontrast(), p=0.25)`；`RandomApply(RandomAdjustSharpness(1.8), p=0.25)`；`RandomApply(GaussianBlur(kernel_size=3), p=0.15)`；`RandomGrayscale(p=0.08)`；`ToTensor()`；`Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225))`。
+- `color_strong`（RGB/highres 训练）：不做裁剪、旋转、仿射、透视或模糊；只做颜色/对比度类增强。`RandomApply(ColorJitter(brightness=0.45, contrast=0.45, saturation=0.30, hue=0.06), p=0.90)`；`RandomApply(RandomAutocontrast(), p=0.35)`；`RandomApply(RandomEqualize(), p=0.15)`；再 `ToTensor()` + ImageNet Normalize。highres 模式中颜色增强发生在 letterbox/切 patch 之前。
 - RGB 验证/推理：不使用随机增强；只做 `Resize((image_size, image_size), bilinear)`、`ToTensor()`、ImageNet Normalize。
 - 缓存特征输入：不走 RGB `weak/strong`；按各自缓存/模型管线 resize 或插值后做对应归一化。
+- 结果图：`validation_freuid.png` 和 dashboard 中的 validation FREUID 子图使用 base-10 log y 轴。
 
 ---
 
@@ -356,6 +358,415 @@
 - submission 校验：best/last 均为 142,818 行；ID 顺序与 sample 一致；NaN 0；越界 0；public 7,821 行预测；private 134,997 行填 0。
 - public 预测分布：best/last 基本相同，public mean 约 0.999999，min 约 0.995650，中位数 1.000000，说明 checkpoint 已塌缩，不建议提交。
 - 结论：weak augmentation + 旧 noisy_or probability clamp 导致 MIL image-level probability 饱和，训练失去有效负样本梯度并塌缩。代码已修复 stable noisy_or 和 threshold 记录问题；需要从修复后代码重新训练或从 last 恢复观察能否拉回。
+
+---
+
+## E011 - ConvNeXt-Tiny high-resolution patch MIL weak augmentation 4090 rerun
+
+- 实验编号：E011
+- 日期：2026-07-03
+- run：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_v3/`
+- config：`configs/convnext_rgb_highres_patch_mil_weak_20ep_4090.yaml`
+- 硬件：RTX 4090
+- 模型：ConvNeXt-Tiny shared backbone + RegionMILModel
+- 输入尺寸：原图 letterbox/resize 到 1536 x 960，再切成 3 列 x 2 行 6 个 patch，每个 patch 为 512 x 480
+- loss：BCEWithLogitsLoss（image-level logit）
+- optimizer：AdamW
+- learning rate：1e-4，CosineAnnealingLR
+- batch size：10
+- DataLoader：`num_workers=8`
+- augmentation：`weak` highres patch 版。训练端对整图做轻 `ColorJitter(0.1, 0.1, 0.05, 0.02)`，再 letterbox 到 1536 x 960 并切 6 patch；验证/推理端只做 letterbox + 切 patch + ImageNet Normalize。
+- validation split：
+  - seed=42
+  - 按默认 stratified split
+  - train 55,481 / validation 13,871
+- MIL pooling：修复后的 stable `noisy_or`
+- region heads：common head 用于所有 patch；portrait head 用于 r1/r4；text head 用 stripe pooling，4 stripes，top-k=2
+- 训练计划：20 epochs
+- 实际状态：按需求停止在 epoch 11 中途；epoch 1-10 均已完整保存 checkpoint 并完成 public test 推理。
+- 前 10 个 epoch 总训练时间：约 14,723 秒（约 245.4 分钟）
+- checkpoint：
+  - epoch 1-10：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_v3/checkpoints/epochs/epoch_001.pt` 到 `epoch_010.pt`
+  - last：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_v3/checkpoints/last.pt`
+- local metric（epoch 10，前 10 个 epoch 中最佳 validation FREUID）：
+  - train loss：0.0008184
+  - validation loss：0.0003674
+  - AUC：0.99999998
+  - AuDET：0.0000000213
+  - APCER@1%BPCER：0.0000000
+  - FREUID：0.0000000106
+  - BPCER：0.0001250
+- 前 10 个 epoch 验证 FREUID：
+  - epoch 1：0.000000543
+  - epoch 2：0.000184318
+  - epoch 3：0.000000767
+  - epoch 4：0.000045610
+  - epoch 5：0.000000138
+  - epoch 6：0.0000000319
+  - epoch 7：0.000000128
+  - epoch 8：0.000003258
+  - epoch 9：0.000000277
+  - epoch 10：0.0000000106
+- public LB 分数：
+  - epoch 1：0.02621
+  - epoch 2：0.07969
+  - epoch 3：0.01728
+  - epoch 4：0.20127
+  - epoch 5：0.00710
+  - epoch 6：0.06718
+  - epoch 7：0.06488
+  - epoch 8：0.02917
+  - epoch 9：0.02699
+  - epoch 10：0.05518
+- submission：
+  - 汇总：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_v3/predictions/epoch_001_to_010_summary.csv`
+- 结论：修复 stable `noisy_or` 后，E010 的全 attack 塌缩问题消失；highres patch MIL + weak augmentation 在 public LB 上从历史 ConvNeXt 512 strong 的 0.12498 明显提升到 0.01728，是当前最佳单模型方向。本地随机验证仍然极乐观，后续需要用更贴近 public/private 分布的划分或跨 type/OOD 验证来选 checkpoint。
+- 下一步：优先比较 epoch 1-10 的 LB/holdout 稳定性；尝试 epoch 6/10 与其他增强模型做 rank/概率集成；补充 OOD split，避免只按极低随机验证 FREUID 选模。
+
+---
+
+## E012 - ConvNeXt-Tiny high-resolution patch MIL text8 noisy-or
+
+- 实验编号：E012
+- 日期：2026-07-04
+- run：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/`
+- config：`configs/convnext_rgb_highres_patch_mil_weak_20ep_4090_text8_noisyor.yaml`
+- 硬件：RTX 4090
+- 模型：ConvNeXt-Tiny shared backbone + RegionMILModel
+- 输入尺寸：原图 letterbox/resize 到 1536 x 960，再切成 3 列 x 2 行 6 个 patch，每个 patch 为 512 x 480
+- text-region 结构：四个 text-related patch 各自的 feature map 按高度方向分成 8 个 horizontal stripes；每个 stripe 输出一个异常 logit；stripe logits 通过 stable noisy-or 聚合成 text patch logit。
+- loss：BCEWithLogitsLoss（image-level logit）
+- optimizer：AdamW
+- learning rate：1e-4，CosineAnnealingLR
+- batch size：10
+- DataLoader：`num_workers=8`
+- augmentation：`weak` highres patch 版。训练端对整图做轻 `ColorJitter(0.1, 0.1, 0.05, 0.02)`，再 letterbox 到 1536 x 960 并切 6 patch；验证/推理端只做 letterbox + 切 patch + ImageNet Normalize。
+- validation split：
+  - seed=42
+  - 按默认 stratified split
+  - train 55,481 / validation 13,871
+- MIL pooling：image-level stable `noisy_or`
+- 训练计划：20 epochs
+- 实际状态：按需求暂停于 epoch 18 中途；已完整完成 epoch 1-17，其中 epoch 1-10 已保存 checkpoint 并完成 public test 推理。
+- checkpoint：
+  - epoch 1-10：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/checkpoints/epochs/epoch_001.pt` 到 `epoch_010.pt`
+  - best：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/checkpoints/best.pt`
+  - last：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/checkpoints/last.pt`
+- local metric（epoch 8，前 17 个完整 epoch 中最佳 validation FREUID）：
+  - train loss：0.0019769
+  - validation loss：0.0014986
+  - AUC：0.99999989
+  - AuDET：0.0000001065
+  - APCER@1%BPCER：0.0000000
+  - FREUID：0.0000000532
+  - BPCER：0.0003750
+- 前 10 个 epoch 验证 FREUID：
+  - epoch 1：0.000659137
+  - epoch 2：0.000931284
+  - epoch 3：0.000000341
+  - epoch 4：0.000000234
+  - epoch 5：0.000210255
+  - epoch 6：0.000163853
+  - epoch 7：0.0000000852
+  - epoch 8：0.0000000532
+  - epoch 9：0.000212607
+  - epoch 10：0.000398249
+- public LB 分数：
+  - epoch 4：0.03391
+  - epoch 5：0.02169
+  - epoch 8：0.02996
+- submission：
+  - epoch 1-10：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/predictions/epoch_001_submission.csv` 到 `epoch_010_submission.csv`
+  - public debug：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/predictions/epoch_001_submission_debug.csv` 到 `epoch_010_submission_debug.csv`
+  - 汇总：`outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/predictions/epoch_001_to_010_summary.csv`
+- submission 校验：每个 epoch submission 均为 142,818 行；public 7,821 行预测；private 134,997 行填 0。
+- public 预测分布（debug CSV，仅 public 7,821 张）：
+  - epoch 1-10 mean 范围：0.508762 到 0.649603
+  - epoch 8 mean：0.624242，median：1.000000，`>=0.5` 数量：4,875，`>=0.9` 数量：4,815
+- 统计图：
+  - `outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/plots/dashboard.png`
+  - `outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/plots/validation_freuid.png`
+  - `outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/plots/epoch_001_to_010_prediction_summary.png`
+  - `outputs/runs/convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8_text8_noisyor_v1/plots/epoch_001_to_010_prediction_boxplot.png`
+- 结论：基本无效，排除
+
+---
+
+## E013 - E011 color-only strong RGB augmentation rerun
+
+- 实验编号：E013
+- 日期：2026-07-04
+- 状态：运行中，PID 15328
+- run：`outputs/runs/convnext_rgb_highres_patch_mil_colorstrong_20ep_4090_b10w8_v1/`
+- config：`configs/convnext_rgb_highres_patch_mil_colorstrong_20ep_4090.yaml`
+- 硬件：RTX 4090
+- 模型：沿用 E011，ConvNeXt-Tiny shared backbone + RegionMILModel
+- 输入尺寸：原图 letterbox/resize 到 1536 x 960，再切成 3 列 x 2 行 6 个 patch，每个 patch 为 512 x 480
+- loss：BCEWithLogitsLoss（image-level logit）
+- optimizer：AdamW
+- learning rate：1e-4，CosineAnnealingLR
+- batch size：10
+- DataLoader：`num_workers=8`
+- augmentation：`color_strong`。不使用裁剪、旋转、仿射、透视或模糊；仅使用强 ColorJitter、RandomAutocontrast、RandomEqualize。
+- validation split：
+  - seed=42
+  - 按默认 stratified split
+  - train 55,481 / validation 13,871
+- MIL pooling：stable `noisy_or`
+- region heads：沿用 E011；common head 用于所有 patch；portrait head 用于 r1/r4；text head 为 4 stripes、top-k=2。
+- 训练计划：20 epochs，保存前 10 个 epoch checkpoint。
+- local metric：
+- public LB 分数：
+  - epoch 4：0.03083
+  - epoch 5：0.03872
+- submission：
+- 结论：效果不好，排除
+
+
+---
+
+## E014 - E011 head/portrait EdgeNeXt-Base, text unchanged
+
+- 实验编号：E014
+- 日期：2026-07-05
+- 状态：运行中，queue PID 19823，当前 train PID 19827
+- run：`outputs/runs/e011_head_edgenext_base_text_convnext_10ep_halfval_v1/`
+- config：`configs/e011_head_edgenext_base_text_convnext_10ep_halfval.yaml`
+- 模型：dual-backbone RegionMIL；r1/r4 portrait/head patch resize 到 512 x 512 后输入 `edgenext_base`；四个 text-related patch 保持 E011 的 ConvNeXt-Tiny + 4-stripe top-k text head。
+- image MIL pooling：stable `noisy_or`
+- 训练计划：10 epochs，`max_steps=55490`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002775.pt` 到 `validation_020_step_055490.pt`（训练完成后应生成）
+- log：`outputs/e011_followup_queue_20260705_020012.log`
+- local metric：
+- public LB 分数：
+- 结论：本地验证直接崩溃，可能为不同patch用不同backbone导致阈值出现问题
+
+---
+
+## E015 - E011 all six patches EdgeNeXt-Base 512
+
+- 实验编号：E015
+- 日期：2026-07-05
+- 状态：队列中，等待 E014 完成后自动启动
+- run：`outputs/runs/e011_allpatch_edgenext_base_512_10ep_halfval_v1/`
+- config：`configs/e011_allpatch_edgenext_base_512_10ep_halfval.yaml`
+- 模型：RegionMIL；六个 patch 均 resize 到 512 x 512 后输入 `edgenext_base`；region heads/text head 结构沿用 E011。
+- image MIL pooling：stable `noisy_or`
+- 训练计划：10 epochs，`max_steps=55490`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002775.pt` 到 `validation_020_step_055490.pt`（训练完成后应生成）
+- log：`outputs/e011_followup_queue_20260705_020012.log`
+- local metric：
+- public LB 分数：
+  - epoch 4.5：0.03968
+  - epoch 5：0.03319
+  - epoch 5.5：0.02743
+  - epoch 10：0.02560
+- 结论：效果不好，排除
+
+---
+
+## E016 - E011 ConvNeXt noisy-or pooling replaced by max
+
+- 实验编号：E016
+- 日期：2026-07-05
+- 状态：队列中，等待 E014/E015 完成后自动启动
+- run：`outputs/runs/e011_convnext_noisypool_max_10ep_halfval_v1/`
+- config：`configs/e011_convnext_noisypool_max_10ep_halfval.yaml`
+- 模型：沿用 E011，ConvNeXt-Tiny shared backbone + RegionMILModel；其余 patch/text head 均不变。
+- image MIL pooling：`max`，替代 E011 的 stable `noisy_or`
+- 训练计划：10 epochs，`max_steps=55490`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002775.pt` 到 `validation_020_step_055490.pt`（训练完成后应生成）
+- log：`outputs/e011_followup_queue_20260705_020012.log`
+- local metric：
+- public LB 分数：
+- 结论：本地验证效果不好，排除
+
+---
+
+## E017 - E011 leave-one-type-out EGYPT/DL fold
+
+- 实验编号：E017
+- 日期：2026-07-06
+- 状态：运行中，queue PID 30333，当前 train PID 30337
+- run：`outputs/runs/e011_typefold_egypt_dl_10ep_halfval_v1/`
+- config：`configs/e011_typefold_egypt_dl_10ep_halfval.yaml`
+- 模型：沿用 E011，ConvNeXt-Tiny shared backbone + RegionMILModel
+- validation split：leave-one-type-out，完整留出 `EGYPT/DL`
+  - train 53,485
+  - validation 15,867
+- 训练计划：10 epochs，`max_steps=53490`；每约 0.5 epoch 验证一次，`validation_interval_steps=2675`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002675.pt` 到 `validation_020_step_053490.pt`（训练完成后应生成）
+- log：`outputs/e011_typefold_egypt_mozambique_20260706_032458.log`
+- local metric：
+- 结论：
+
+---
+
+## E018 - E011 leave-one-type-out MOZAMBIQUE/DL fold
+
+- 实验编号：E018
+- 日期：2026-07-06
+- 状态：队列中，等待 E017 完成后自动启动
+- run：`outputs/runs/e011_typefold_mozambique_dl_10ep_halfval_v1/`
+- config：`configs/e011_typefold_mozambique_dl_10ep_halfval.yaml`
+- 模型：沿用 E011，ConvNeXt-Tiny shared backbone + RegionMILModel
+- validation split：leave-one-type-out，完整留出 `MOZAMBIQUE/DL`
+  - train 55,987
+  - validation 13,365
+- 训练计划：10 epochs，`max_steps=55990`；每约 0.5 epoch 验证一次，`validation_interval_steps=2800`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002800.pt` 到 `validation_020_step_055990.pt`（训练完成后应生成）
+- log：`outputs/e011_typefold_egypt_mozambique_20260706_032458.log`
+- local metric：
+- 结论：
+
+---
+
+## E019 - E011 leave-one-type-out BENIN/DL fold
+
+- 实验编号：E019
+- 日期：2026-07-06
+- 状态：运行中，queue PID 35885，当前 train PID 35889
+- run：`outputs/runs/e011_typefold_benin_dl_10ep_halfval_v1/`
+- config：`configs/e011_typefold_benin_dl_10ep_halfval.yaml`
+- 模型：沿用 E011，ConvNeXt-Tiny shared backbone + RegionMILModel
+- validation split：leave-one-type-out，完整留出 `BENIN/DL`
+  - train 55,983
+  - validation 13,369
+- 训练计划：10 epochs，`max_steps=55990`；每约 0.5 epoch 验证一次，`validation_interval_steps=2800`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002800.pt` 到 `validation_020_step_055990.pt`（训练完成后应生成）
+- log：`outputs/e011_typefold_remaining_three_20260706_145912_setsid.log`
+- local metric：
+- 结论：
+
+---
+
+## E020 - E011 leave-one-type-out GUINEA/DL fold
+
+- 实验编号：E020
+- 日期：2026-07-06
+- 状态：队列中，等待 E019 完成后自动启动
+- run：`outputs/runs/e011_typefold_guinea_dl_10ep_halfval_v1/`
+- config：`configs/e011_typefold_guinea_dl_10ep_halfval.yaml`
+- 模型：沿用 E011，ConvNeXt-Tiny shared backbone + RegionMILModel
+- validation split：leave-one-type-out，完整留出 `GUINEA/DL`
+  - train 55,963
+  - validation 13,389
+- 训练计划：10 epochs，`max_steps=55970`；每约 0.5 epoch 验证一次，`validation_interval_steps=2799`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002799.pt` 到 `validation_020_step_055970.pt`（训练完成后应生成）
+- log：`outputs/e011_typefold_remaining_three_20260706_145912_setsid.log`
+- local metric：
+- 结论：
+
+---
+
+## E021 - E011 leave-one-type-out MAURITIUS/ID fold
+
+- 实验编号：E021
+- 日期：2026-07-06
+- 状态：队列中，等待 E020 完成后自动启动
+- run：`outputs/runs/e011_typefold_mauritius_id_10ep_halfval_v1/`
+- config：`configs/e011_typefold_mauritius_id_10ep_halfval.yaml`
+- 模型：沿用 E011，ConvNeXt-Tiny shared backbone + RegionMILModel
+- validation split：leave-one-type-out，完整留出 `MAURITIUS/ID`
+  - train 55,990
+  - validation 13,362
+- 训练计划：10 epochs，`max_steps=55990`；每约 0.5 epoch 验证一次，`validation_interval_steps=2800`；保存前 20 个验证点 checkpoint。
+- checkpoint：`checkpoints/steps/validation_001_step_002800.pt` 到 `validation_020_step_055990.pt`（训练完成后应生成）
+- log：`outputs/e011_typefold_remaining_three_20260706_145912_setsid.log`
+- local metric：
+- 结论：
+
+---
+
+## E022 - E011 text multi-scale 8-stripe noisy-or head
+
+- 实验编号：E022
+- 日期：2026-07-07
+- 状态：运行中，queue PID 43693，当前 train PID 43697
+- run：`outputs/runs/e022_e011_text_multiscale_8stripe_10ep_halfval_v1/`
+- config：`configs/e022_e011_text_multiscale_8stripe_10ep_halfval.yaml`
+- 模型：E011 ConvNeXt-Tiny shared backbone + RegionMILModel；头像 patch 结构不变。
+- text region 结构：
+  - 每个 text patch 同时输出整 patch coarse logit 和 8 个 horizontal stripe logits。
+  - coarse + stripes 使用 noisy-or 聚合为 text patch logit。
+  - text patch logit 替代原 common GAP + stripe residual 加法，避免重复粗粒度证据。
+- image MIL pooling：stable `noisy_or`
+- 训练计划：10 epochs，`max_steps=55490`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 20 个验证点 checkpoint。
+- log：`outputs/e022_e023_now_20260707_144240_retry.log`
+- local metric：
+- public LB 分数：0.03
+- 结论：LB效果不好，排除
+
+---
+
+## E023 - E011 portrait/text two-branch affine noisy-or fusion
+
+- 实验编号：E023
+- 日期：2026-07-07
+- 状态：队列中，等待 E022 完成后自动启动
+- run：`outputs/runs/e023_e011_two_branch_affine_noisyor_5ep_halfval_v1/`
+- config：`configs/e023_e011_two_branch_affine_noisyor_5ep_halfval.yaml`
+- 模型：E011 ConvNeXt-Tiny shared backbone + RegionMILModel；patch/text head 结构沿用 E011。
+- image pooling 结构：
+  - portrait patches 和 text patches 先分别 noisy-or 聚合为两个 group logits。
+  - 两个 group logits 经过轻量可学习 affine 校准。
+  - 校准后的 portrait/text group logits 再 noisy-or 为 image logit。
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- log：`outputs/e022_e023_now_20260707_144240_retry.log`
+- local metric：
+- public LB 分数：0.00414
+- 结论：效果很好，采用
+
+---
+
+## E025 - E023 portrait 2x2 grid top-k head
+
+- 实验编号：E025
+- 日期：2026-07-08
+- 状态：训练完成；10 个 checkpoint 已完成 public 推理
+- run：`outputs/runs/e025_e023_portrait_grid2x2_5ep_halfval_v1/`
+- config：`configs/e025_e023_portrait_grid2x2_5ep_halfval.yaml`
+- 模型：E023 portrait/text two-branch affine noisy-or fusion；text head 沿用 E011/E023 stripe top-k。
+- patch 内部结构：
+  - portrait/head patches 使用 `2x2` spatial grid head。
+  - 每个 cell 输出一个 logit，`top_k=2` 后取均值作为 portrait patch residual/head logit。
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- log：`outputs/e025_e026_now_20260708_030813.log`
+- local metric（best validation 6，epoch 3.0）：
+  - validation loss：0.0008057
+  - AUC：1.000000
+  - AuDET：0.000000
+  - APCER@1%BPCER：0.000000
+  - FREUID：0.000000
+- prediction summary：`outputs/runs/e025_e023_portrait_grid2x2_5ep_halfval_v1/predictions/validation_001_to_010_summary.csv`
+- public LB 分数：0.00546
+- 结论：效果不好，待优化？
+
+---
+
+## E026 - E023 coarse + local residual heads
+
+- 实验编号：E026
+- 日期：2026-07-08
+- 状态：训练完成；10 个 checkpoint 已完成 public 推理
+- run：`outputs/runs/e026_e023_coarse_local_residual_5ep_halfval_v1/`
+- config：`configs/e026_e023_coarse_local_residual_5ep_halfval.yaml`
+- 模型：E023 portrait/text two-branch affine noisy-or fusion。
+- patch 内部结构：
+  - portrait/head patches：coarse GAP logit + `alpha * 2x2 grid top-k logit`。
+  - text patches：coarse GAP logit + `alpha * 4-stripe top-k logit`。
+  - `alpha` 可学习，初始化为 `0.25`。
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- log：`outputs/e025_e026_now_20260708_030813.log`
+- local metric（best validation 1，epoch 0.5）：
+  - validation loss：0.0013321
+  - AUC：0.9999997
+  - AuDET：0.0000003
+  - APCER@1%BPCER：0.000000
+  - FREUID：0.0000001
+- prediction summary：`outputs/runs/e026_e023_coarse_local_residual_5ep_halfval_v1/predictions/validation_001_to_010_summary.csv`
+- public LB 分数：0.016
+- 结论：效果不好，排除
 
 ---
 

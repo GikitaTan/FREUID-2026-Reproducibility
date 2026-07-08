@@ -1,0 +1,55 @@
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  num_workers: 8
+  input_mode: highres_patch
+  augmentation: weak
+  highres:
+    canvas_width: 1536
+    canvas_height: 960
+    patch_rows: 2
+    patch_columns: 3
+
+model:
+  type: region_mil
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  in_chans: 3
+  weights_cache_dir: outputs/shared/model_cache
+  mil:
+    pooling: noisy_or
+    top_k: 2
+    head_dropout: 0.0
+    text_head:
+      type: stripe
+      stripes: 4
+      top_k: 2
+
+train:
+  epochs: 20
+  batch_size: 10
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  validation_fraction: 0.2
+  device: cuda
+  amp: true
+  scheduler: cosine
+  log_interval: 200
+  max_train_batches: null
+  max_validation_batches: null
+  save_validation_debug: true
+  save_first_n_epoch_checkpoints: 10
+
+inference:
+  batch_size: 10
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+  save_debug_csv: true
+
+output:
+  root: outputs
+  experiment_name: convnext_rgb_highres_patch_mil_weak_20ep_4090_b10w8

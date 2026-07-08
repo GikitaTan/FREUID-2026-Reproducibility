@@ -434,6 +434,12 @@ def train(
         else None
     )
     log_interval = int(train_config.get("log_interval", 100))
+    save_first_n_epoch_checkpoints = int(
+        train_config.get("save_first_n_epoch_checkpoints", 0) or 0
+    )
+    save_first_n_step_checkpoints = int(
+        train_config.get("save_first_n_step_checkpoints", 0) or 0
+    )
 
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     invocation_metadata = {
@@ -548,6 +554,7 @@ def train(
         interval_loss = 0.0
         interval_samples = 0
         interval_start = time.perf_counter()
+        validation_index = 0
         for step in range(start_step + 1, max_steps + 1):
             optimizer.zero_grad(set_to_none=True)
             step_loss = 0.0
@@ -593,6 +600,7 @@ def train(
             if not should_validate:
                 continue
 
+            validation_index += 1
             validation_metrics = validate(
                 model=model,
                 loader=validation_loader,
@@ -609,6 +617,8 @@ def train(
             interval_seconds = time.perf_counter() - interval_start
             step_record = {
                 "step": step,
+                "validation_index": validation_index,
+                "epoch_fraction": step / max(len(train_loader), 1),
                 "train_loss": interval_loss / max(interval_samples, 1),
                 "learning_rate": optimizer.param_groups[0]["lr"],
                 "interval_seconds": interval_seconds,
@@ -653,6 +663,19 @@ def train(
                 checkpoint_state,
                 run_paths.checkpoints / "last.pt",
             )
+            if (
+                save_first_n_step_checkpoints > 0
+                and validation_index <= save_first_n_step_checkpoints
+            ):
+                save_checkpoint(
+                    checkpoint_state,
+                    run_paths.checkpoints
+                    / "steps"
+                    / (
+                        f"validation_{validation_index:03d}"
+                        f"_step_{step:06d}.pt"
+                    ),
+                )
             if is_new_best:
                 save_checkpoint(
                     checkpoint_state,
@@ -754,6 +777,16 @@ def train(
             checkpoint_state,
             run_paths.checkpoints / "last.pt",
         )
+        if (
+            save_first_n_epoch_checkpoints > 0
+            and epoch + 1 <= save_first_n_epoch_checkpoints
+        ):
+            save_checkpoint(
+                checkpoint_state,
+                run_paths.checkpoints
+                / "epochs"
+                / f"epoch_{epoch + 1:03d}.pt",
+            )
 
         if is_new_best:
             save_checkpoint(

@@ -111,6 +111,24 @@ def readable_name(value: str) -> str:
     return value.replace("validation_", "val ").replace("_", " ").title()
 
 
+def plotted_metric_values(series: pd.Series, metric: str) -> pd.Series:
+    """Return y-values adjusted only for plotting special metrics."""
+
+    values = pd.to_numeric(series, errors="coerce").copy()
+    if metric == "validation_freuid":
+        positive = values[(values > 0) & np.isfinite(values)]
+        floor = min(float(positive.min()) * 0.5, 1e-12) if not positive.empty else 1e-12
+        values = values.mask(values <= 0, floor)
+    return values
+
+
+def style_metric_axis(axis: Any, metric: str) -> None:
+    """Apply metric-specific axis formatting."""
+
+    if metric == "validation_freuid":
+        axis.set_yscale("log", base=10)
+
+
 def plot_one_metric(
     frame: pd.DataFrame,
     x_column: str,
@@ -121,9 +139,10 @@ def plot_one_metric(
     """Write one metric-vs-progress PNG."""
 
     figure, axis = plt.subplots(figsize=(9, 5))
+    y_values = plotted_metric_values(frame[metric], metric)
     axis.plot(
         frame[x_column],
-        frame[metric],
+        y_values,
         marker="o",
         linewidth=1.8,
         markersize=4,
@@ -145,7 +164,7 @@ def plot_one_metric(
         )
         axis.scatter(
             [frame.loc[best_index, x_column]],
-            [frame.loc[best_index, metric]],
+            [y_values.loc[best_index]],
             color="crimson",
             s=45,
             zorder=3,
@@ -155,6 +174,7 @@ def plot_one_metric(
     axis.set_title(f"{title_prefix}: {readable_name(metric)}")
     axis.set_xlabel(readable_name(x_column))
     axis.set_ylabel(readable_name(metric))
+    style_metric_axis(axis, metric)
     axis.grid(alpha=0.25)
     figure.tight_layout()
     figure.savefig(output_path, dpi=160)
@@ -179,15 +199,17 @@ def plot_dashboard(
         squeeze=False,
     )
     for axis, metric in zip(axes.flat, metrics):
+        y_values = plotted_metric_values(frame[metric], metric)
         axis.plot(
             frame[x_column],
-            frame[metric],
+            y_values,
             marker="o",
             linewidth=1.4,
             markersize=3,
         )
         axis.set_title(readable_name(metric))
         axis.set_xlabel(readable_name(x_column))
+        style_metric_axis(axis, metric)
         axis.grid(alpha=0.25)
     for axis in axes.flat[len(metrics) :]:
         axis.set_visible(False)
@@ -233,6 +255,23 @@ def plot_run_metrics(run_directory: str | Path) -> Path:
     return plot_directory
 
 
+def resolve_run_directory(value: str | Path) -> Path:
+    """Resolve local run paths, including old Windows paths in CV summaries."""
+
+    candidate = Path(value)
+    if (candidate / "metrics.jsonl").is_file():
+        return candidate
+
+    normalized = str(value).replace("\\", "/")
+    marker = "outputs/runs/"
+    if marker in normalized:
+        run_name = normalized.split(marker, 1)[1].split("/", 1)[0]
+        local_candidate = Path("outputs") / "runs" / run_name
+        if (local_candidate / "metrics.jsonl").is_file():
+            return local_candidate
+    return candidate
+
+
 def plot_cv_summary(cv_directory: str | Path) -> Path:
     """Generate cross-fold curves and best-metric bar charts."""
 
@@ -246,7 +285,10 @@ def plot_cv_summary(cv_directory: str | Path) -> Path:
         raise ValueError(f"No folds in {summary_path}")
 
     plot_directory = ensure_dir(cv_path / "plots")
-    run_directories = [Path(fold["run_directory"]) for fold in folds]
+    run_directories = [
+        resolve_run_directory(fold["run_directory"])
+        for fold in folds
+    ]
     frames = [load_metric_frame(run) for run in run_directories]
     x_columns = [find_x_column(frame) for frame in frames]
     shared_metrics = sorted(
@@ -261,9 +303,10 @@ def plot_cv_summary(cv_directory: str | Path) -> Path:
     for metric in shared_metrics:
         figure, axis = plt.subplots(figsize=(10, 6))
         for fold, frame, x_column in zip(folds, frames, x_columns):
+            y_values = plotted_metric_values(frame[metric], metric)
             axis.plot(
                 frame[x_column],
-                frame[metric],
+                y_values,
                 marker="o",
                 markersize=3,
                 linewidth=1.4,
@@ -272,6 +315,7 @@ def plot_cv_summary(cv_directory: str | Path) -> Path:
         axis.set_title(f"{summary['cv_id']}: {readable_name(metric)}")
         axis.set_xlabel("Step / Epoch")
         axis.set_ylabel(readable_name(metric))
+        style_metric_axis(axis, metric)
         axis.grid(alpha=0.25)
         axis.legend(fontsize=8)
         figure.tight_layout()
@@ -290,12 +334,14 @@ def plot_cv_summary(cv_directory: str | Path) -> Path:
     labels = [fold["validation_type"] for fold in folds]
     figure, axes = plt.subplots(2, 2, figsize=(14, 9))
     for axis, metric in zip(axes.flat, best_metrics):
-        values = [fold[metric] for fold in folds]
+        raw_values = pd.Series([fold[metric] for fold in folds])
+        values = plotted_metric_values(raw_values, metric)
         bars = axis.bar(labels, values)
         axis.set_title(f"Best {readable_name(metric)}")
         axis.tick_params(axis="x", rotation=25)
+        style_metric_axis(axis, metric)
         axis.grid(axis="y", alpha=0.25)
-        for bar, value in zip(bars, values):
+        for bar, value in zip(bars, raw_values):
             axis.text(
                 bar.get_x() + bar.get_width() / 2,
                 bar.get_height(),

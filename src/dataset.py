@@ -229,7 +229,7 @@ class HighresPatchTransform:
         from torchvision import transforms
         from torchvision.transforms import InterpolationMode
 
-        if augmentation not in {"none", "weak", "strong"}:
+        if augmentation not in {"none", "weak", "strong", "color_strong"}:
             raise ValueError(f"Unknown augmentation level: {augmentation}")
 
         operations: list[Callable[..., Any]] = []
@@ -286,6 +286,24 @@ class HighresPatchTransform:
                     saturation=0.05,
                     hue=0.02,
                 )
+            )
+        elif training and augmentation == "color_strong":
+            operations.extend(
+                [
+                    transforms.RandomApply(
+                        [
+                            transforms.ColorJitter(
+                                brightness=0.45,
+                                contrast=0.45,
+                                saturation=0.30,
+                                hue=0.06,
+                            )
+                        ],
+                        p=0.90,
+                    ),
+                    transforms.RandomApply([transforms.RandomAutocontrast()], p=0.35),
+                    transforms.RandomApply([transforms.RandomEqualize()], p=0.15),
+                ]
             )
 
         self.preprocess = transforms.Compose(operations) if operations else None
@@ -398,7 +416,25 @@ def build_transforms(
                 hue=0.02,
             )
         )
-    elif training and augmentation not in {"none", "weak", "strong"}:
+    elif training and augmentation == "color_strong":
+        operations.extend(
+            [
+                transforms.RandomApply(
+                    [
+                        transforms.ColorJitter(
+                            brightness=0.45,
+                            contrast=0.45,
+                            saturation=0.30,
+                            hue=0.06,
+                        )
+                    ],
+                    p=0.90,
+                ),
+                transforms.RandomApply([transforms.RandomAutocontrast()], p=0.35),
+                transforms.RandomApply([transforms.RandomEqualize()], p=0.15),
+            ]
+        )
+    elif training and augmentation not in {"none", "weak", "strong", "color_strong"}:
         raise ValueError(f"Unknown augmentation level: {augmentation}")
     operations.extend(
         [
