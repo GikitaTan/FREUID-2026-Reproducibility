@@ -9,7 +9,10 @@
 \usepackage{microtype}
 \usepackage{geometry}
 \usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
 \usepackage{amsmath}
+\usepackage{amssymb}
 \usepackage{hyperref}
 \usepackage{xcolor}
 
@@ -28,7 +31,7 @@
 
 \title{%
   \textbf{The FREUID Challenge 2026}\\[0.4em]
-  \large Technical Report --- \teamname
+  \large Technical Report and Experiment Retrospective --- \teamname
 }
 \author{GikitaTan\\\small\url{https://github.com/GikitaTan}}
 \date{Report date: \reportdate}
@@ -50,7 +53,10 @@ inference graph deterministic. The final single checkpoint achieved a public
 leaderboard FREUID score of 0.00286 (lower is better). No private labels, external
 fraud datasets, test-time augmentation, fold ensemble, or model ensemble were used.
 Source code, configurations, derived public document-type metadata, and an
-inference-only checkpoint are published with a frozen commit and checksum.
+inference-only checkpoint are published with a frozen commit and checksum. The
+report also preserves the post-E027 experiment path, including rejected objectives,
+augmentations, continuation schedules, and calibration methods, so the repository can
+serve as a reusable document-forensics study rather than only a submission artifact.
 \end{abstract}
 
 \noindent\textbf{Competition:} The FREUID Challenge 2026 (IJCAI-ECAI 2026)\\
@@ -75,47 +81,339 @@ temporarily unavailable during training.
 \section{Method}
 \label{sec:method}
 
-\subsection{Preprocessing and patch representation}
-An RGB input is resized with preserved aspect ratio and letterboxed onto a white
-$1536\times960$ canvas. The canvas is divided into two rows and three columns,
-producing six $480\times512$ patches. Each patch is normalized with ImageNet channel
-statistics. Training uses weak color jitter only; inference performs deterministic
-letterboxing, cropping, tensor conversion, and normalization.
+This section documents both the final E050 computation and the experiment-driven
+reasoning that produced it. The latter is intentionally detailed: many apparently
+reasonable changes improved an almost saturated local split while degrading the
+public leaderboard, and those negative results are useful when adapting the project
+to another document-forensics dataset.
 
-\subsection{Model architecture}
-The shared feature extractor is \texttt{convnext\_tiny.fb\_in1k} from timm, initialized
-with public ImageNet-1K weights~\cite{convnext,timm}. The complete model contains
-27,822,463 parameters. A common global-average-pooling logit head evaluates every
-patch. The two left-column patches additionally use a portrait head, while the four
-remaining patches use a four-stripe text head that retains the strongest two stripe
-responses. Portrait and text region evidence is reduced to two calibrated group
-logits and fused with affine noisy-OR pooling.
+\subsection{Problem formulation and design constraints}
+For a document image $x$, the target $y\in\{0,1\}$ is zero for bona fide and one for
+attack. The model returns an attack logit $L(x)$ and probability
+$p(x)=\sigma(L(x))$. The challenge metric emphasizes both overall DET ranking and
+the difficult low-BPCER operating region. Consequently, the desired representation
+must preserve small local artifacts, but the final score must also be well ordered
+in the extreme genuine and attack tails.
 
-Five known document types receive learned portrait/text affine parameters. A sixth
-global-default entry is used for missing metadata and unseen private document types.
-This fallback is important because private data may contain layouts absent from the
-training metadata.
+Three observations guided the design. First, reducing a complete identity document
+to a small square destroys text edges and local compositing cues. Second, a fixed
+layout is useful on known templates but is a dangerous shortcut for new document
+types. Third, the random validation split is nearly perfectly separable and is not a
+reliable model selector. We therefore kept a high-resolution fixed patch geometry,
+used weak image augmentation, and introduced regularization directly at the evidence
+and head levels rather than applying large geometric transformations.
 
-\subsection{Training objective and procedure}
-The official 69,352 labeled training images are used. The E050 stage starts from the
-E040 checkpoint and runs 3,468 optimizer steps, approximately one half epoch, with
-batch size 10 and automatic mixed precision. AdamW uses weight decay $10^{-4}$ and a
-cosine schedule. Differential learning rates are $10^{-6}$ for the backbone and
-$5\times10^{-6}$ for existing heads and type-affine parameters.
+\subsection{Deterministic canvas and patch coordinates}
+The input is decoded as RGB. Let its original size be $W\times H$. It is resized by
+the factor
+\begin{equation}
+  s=\min(1536/W,\;960/H)
+\end{equation}
+with bilinear interpolation, centered on a white $1536\times960$ canvas, and never
+stretched anisotropically. The canvas is traversed in row-major order and divided
+into a $2\times3$ grid. This produces six non-overlapping $512\times480$ crops
+(width by height):
+\begin{equation}
+  x\in[512c,512(c+1)),\quad y\in[480r,480(r+1)),
+  \qquad r\in\{0,1\},\ c\in\{0,1,2\}.
+\end{equation}
+The top-left and bottom-left crops form the portrait group
+$\mathcal P=\{0,3\}$; the other four form the text group
+$\mathcal T=\{1,2,4,5\}$. Each crop is converted to $[0,1]$ and normalized with
+ImageNet mean $(0.485,0.456,0.406)$ and standard deviation
+$(0.229,0.224,0.225)$.
 
-The main loss is binary cross-entropy with logits. A batch hard-pair ranking term has
-weight 0.01, hard ratio 0.5, margin 1.0, and temperature 2.0. Type-affine parameters
-receive an identity-preserving regularizer of weight 0.001. During training, 2\% of
-region logits are dropped while retaining at least one patch in each semantic group.
-Independently, a specialized portrait/text head falls back to the common head with
-5\% probability. Both mechanisms are disabled for validation and inference. The
-global random seed is 2032.
+The final training transform applies only weak color jitter before letterboxing:
+brightness and contrast amplitudes 0.1, saturation 0.05, and hue 0.02. There is no
+random crop, flip, perspective warp, blur, or geometric transform in E050. Inference
+contains no stochastic transform. This ordering matters: augmentation occurs on the
+whole image, whereas patch extraction is deterministic and therefore preserves the
+semantic coordinate system used by the heads.
+
+\subsection{Shared ConvNeXt feature extractor}
+All six crops share one \texttt{convnext\_tiny.fb\_in1k} encoder from timm, initialized
+with public ImageNet-1K weights~\cite{convnext,timm}. If $x_i$ is patch $i$, then
+\begin{equation}
+  F_i=B_{\theta}(x_i),\qquad i=0,\ldots,5,
+\end{equation}
+where $F_i\in\mathbb R^{C\times h\times w}$ is the final spatial feature map. Patches
+are flattened into the batch dimension for one backbone call and reshaped afterward;
+there are not six separate encoders. The complete E050 model contains 27,822,463
+parameters.
+
+\subsection{Common and specialized patch heads}
+The common head is available at every coordinate. It globally averages the feature
+map and applies one linear classifier:
+\begin{equation}
+  c_i=w_c^{\top}\operatorname{GAP}(F_i)+b_c.
+\end{equation}
+For $i\in\mathcal P$, a separate portrait GAP classifier produces
+\begin{equation}
+  u_i^{P}=w_P^{\top}\operatorname{GAP}(F_i)+b_P,
+  \qquad r_i=c_i+u_i^{P}.
+\end{equation}
+Thus, the portrait module is a residual evidence head rather than a replacement for
+the shared detector.
+
+For $i\in\mathcal T$, adaptive average pooling divides $F_i$ into four horizontal
+feature stripes. A shared linear layer produces stripe logits $q_{i,1},\ldots,q_{i,4}$.
+The text residual retains the two largest responses:
+\begin{equation}
+  u_i^{T}=\frac{1}{2}\sum_{q\in\operatorname{Top2}
+  (q_{i,1},\ldots,q_{i,4})}q,
+  \qquad r_i=c_i+u_i^{T}.
+\end{equation}
+The stripe head allows a narrow altered text band to influence its patch score without
+requiring the entire crop to be abnormal. Both specialized heads use the same
+backbone features as the common head; E050 has no separate portrait or OCR network.
+
+\subsection{Hierarchical logit-space noisy-OR fusion}
+Fraud may be visible in only one region, so mean pooling would dilute sparse evidence.
+For logits $\boldsymbol\ell=(\ell_1,\ldots,\ell_m)$, define
+\begin{align}
+  P_{\mathrm{NO}}(\boldsymbol\ell)
+    &=1-\prod_{j=1}^{m}\left(1-\sigma(\ell_j)\right),\\
+  \mathcal N(\boldsymbol\ell)
+    &=\operatorname{logit}\left(P_{\mathrm{NO}}(\boldsymbol\ell)\right).
+\end{align}
+The implementation stays in FP32 logit space. With
+$q=\sum_j\log\sigma(-\ell_j)$, it evaluates
+\begin{equation}
+  \mathcal N(\boldsymbol\ell)=\log(-\operatorname{expm1}(q))-q,
+\end{equation}
+which avoids first forming a probability rounded to exactly one.
+
+The first fusion level independently pools portrait and text patch evidence. E023
+introduced a learned global affine transform for each semantic branch:
+\begin{align}
+  z_P &= \exp(a_P)\,\mathcal N(\{r_i:i\in\mathcal P\})+b_P',\\
+  z_T &= \exp(a_T)\,\mathcal N(\{r_i:i\in\mathcal T\})+b_T'.
+\end{align}
+Parameterizing scale as an exponential keeps it positive and therefore preserves the
+within-branch ordering. A second noisy-OR ultimately combines the two branch logits.
+This two-level hierarchy reflects the intended semantics: several possible local cues
+within a portrait or text field, followed by either semantic group being sufficient
+to flag the document.
+
+\subsection{Document-type affine calibration and fallback}
+E034 inserted another residual affine transform after the global branch affine and
+before final fusion. For document type $t$ and branch $g\in\{P,T\}$,
+\begin{equation}
+  \widetilde z_{t,g}=\exp(\alpha_{t,g})z_g+\beta_{t,g},\qquad
+  L(x,t)=\mathcal N(\widetilde z_{t,P},\widetilde z_{t,T}).
+\end{equation}
+There are five known entries (BENIN/DL, EGYPT/DL, GUINEA/DL, MAURITIUS/ID, and
+MOZAMBIQUE/DL) plus \texttt{\_\_GLOBAL\_DEFAULT\_\_}. All log-scales and biases are
+zero-initialized, making this addition exactly identity at initialization. Missing,
+invalid, or unseen type IDs are mapped to the global default rather than guessed.
+
+For the public set, a lightweight metadata sidecar was constructed from official
+training data only. A multinomial logistic regression with $C=0.1$ used flattened
+$16\times10$ RGB template thumbnails from 200 training samples per type. Its
+stratified 20\% audit split reached 100\% type accuracy; mean public confidence was
+0.9508. This classifier is not part of the fraud model and is not used when metadata
+is absent. A later audit found nearly identical public outputs for inferred types and
+the global default. Moreover, the final E034 type-affine values were close to identity.
+Therefore the E034 leaderboard gain should not be interpreted as clean causal evidence
+for type conditioning: most of its effect came from the accompanying low-learning-rate
+continuation. The fallback remains in E050 because it is safe, explicit, and supports
+future type-aware work, not because the project demonstrated a large calibration gain.
+
+\subsection{E050 training-only evidence regularization}
+E050 uses two complementary masks, both applied only while \texttt{model.training} is
+true. First, region evidence dropout independently masks each final patch logit with
+probability $p_r=0.02$:
+\begin{equation}
+  r_i' = \begin{cases}
+    -20, & d_i=1,\\
+    r_i, & d_i=0,
+  \end{cases}
+  \qquad d_i\sim\operatorname{Bernoulli}(0.02).
+\end{equation}
+The value $-20$ is effectively ``no attack evidence'' after sigmoid. If all patches in
+either $\mathcal P$ or $\mathcal T$ are selected, one uniformly chosen member of that
+group is restored. This constraint keeps both branches in the computational graph and
+avoids degenerate all-missing examples. The mask is applied after common/specialized
+head combination and before group noisy-OR.
+
+Second, specialized-head residual dropout targets a different shortcut. For every
+portrait or text patch, independently with $p_h=0.05$, the specialized result falls
+back to the common logit:
+\begin{equation}
+  r_i=c_i+m_i u_i^{g},\qquad
+  m_i\sim\operatorname{Bernoulli}(0.95),\quad g\in\{P,T\}.
+\end{equation}
+This is not conventional activation dropout and uses no inverted $1/(1-p)$ scaling.
+It asks the shared head to solve the task at every coordinate when layout-specific
+evidence disappears. At evaluation, all $m_i=1$ and no region is masked, so the
+inference graph and parameter count are unchanged. Region dropout teaches redundancy
+across locations; residual dropout teaches redundancy across head specialization.
+Their public logit increments were only moderately correlated, supporting the view
+that they regularize different failure modes.
+
+\subsection{Loss function}
+For batch logits $L_i$ and labels $y_i$, the primary loss is
+\begin{equation}
+  \mathcal L_{\mathrm{BCE}}=
+  \frac{1}{n}\sum_i\left[-y_i\log\sigma(L_i)
+  -(1-y_i)\log(1-\sigma(L_i))\right],
+\end{equation}
+implemented as numerically stable BCE with logits.
+
+E040 added a smooth hard-pair ranking term that E050 retains. Let $G$ be the largest
+50\% of bona-fide logits (hard false-positive tail), and $A$ the smallest 50\% of
+attack logits (hard false-negative tail). With margin $m=1$ and temperature $\tau=2$,
+\begin{equation}
+  \mathcal L_{\mathrm{pair}}=
+  \frac{\tau}{|A||G|}\sum_{a\in A}\sum_{g\in G}
+  \operatorname{softplus}\left(\frac{m-(a-g)}{\tau}\right).
+\end{equation}
+Unlike a threshold loss, this objective directly asks difficult attacks to rank above
+difficult bona-fide samples without choosing a batch-dependent operating threshold.
+If a batch lacks either class the term is zero.
+
+The type-conditioned parameters receive an identity-preserving penalty
+\begin{equation}
+  \mathcal L_{\mathrm{type}}=
+  \operatorname{mean}(\alpha_P^2)+\operatorname{mean}(\beta_P^2)+
+  \operatorname{mean}(\alpha_T^2)+\operatorname{mean}(\beta_T^2).
+\end{equation}
+The complete final-stage objective is
+\begin{equation}
+  \mathcal L=\mathcal L_{\mathrm{BCE}}
+  +0.01\mathcal L_{\mathrm{pair}}
+  +0.001\mathcal L_{\mathrm{type}}.
+\end{equation}
+E050 does not use label smoothing, negative-region auxiliary supervision, synthetic
+splice labels, or a separate calibration loss.
+
+\subsection{Checkpoint lineage and optimization schedule}
+E050 is a staged continuation rather than a model trained from scratch. The lineage
+is important for reproduction:
+\begin{enumerate}
+  \item \textbf{E023 base:} train the six-patch, two-branch affine noisy-OR model for
+  five epochs on the 80\% training split and retain validation checkpoint 8
+  (step 22,200).
+  \item \textbf{E034 continuation:} load E023, add identity-initialized type-affine
+  parameters, train only those new parameters for 2,775 steps, then jointly continue
+  to step 27,745 with learning rates $10^{-5}$ (backbone), $5\times10^{-5}$
+  (existing heads), and $3\times10^{-4}$ (type affine).
+  \item \textbf{E040 ranking stage:} load E034 last, include all 69,352 labeled images
+  in optimization, add the hard-pair term, and train 3,468 steps (approximately half
+  an epoch) with learning rates $10^{-6}$ for the backbone and $5\times10^{-6}$ for
+  heads/type parameters.
+  \item \textbf{E050 robustness stage:} load the E040 step-3,468 checkpoint, enable
+  2\% region and 5\% specialized-residual dropout, and run a separate controlled
+  3,468-step continuation with the same differential learning rates.
+\end{enumerate}
+The final stage uses AdamW, weight decay $10^{-4}$, a cosine schedule over 3,468
+optimizer steps, batch size 10, automatic mixed precision, eight data-loader workers,
+and seed 2032. E050 starts from E040, not E044c: this makes the joint regularizer a
+controlled test against the same parent rather than a second continuation of an
+already regularized checkpoint. The nominal 20\% validation rows are included in
+E040/E050 optimization, so subsequent validation values are overlap diagnostics only.
+
+\subsection{Method development after E027}
+Table~\ref{tab:post-e027} records the full path from local-loss experiments to E050.
+Scores are public FREUID values and lower is better; ``--'' means that the candidate
+was deliberately not submitted or no separate score was recorded. Comparisons should
+be read as sequential engineering evidence rather than a perfectly factorial study.
+
+\small
+\begin{longtable}{@{}p{1.6cm}p{4.85cm}p{1.55cm}p{5.7cm}@{}}
+  \caption{Experiment-driven method development after E027.}
+  \label{tab:post-e027}\\
+  \toprule
+  Exp. & Intervention & Public & Decision and reusable lesson \\
+  \midrule
+  \endfirsthead
+  \toprule
+  Exp. & Intervention & Public & Decision and reusable lesson \\
+  \midrule
+  \endhead
+  E027--E029 & Bona-fide-only group/region BCE; E029 fixed a reduction that had
+  effectively doubled the auxiliary weight. & 0.01238 & Even correctly reduced local
+  supervision over-constrained every patch to look genuine. Near-perfect local metrics
+  did not predict cross-domain ranking. \\
+  E030 & Batch 99th-percentile genuine threshold plus genuine-tail and attack-margin
+  softplus penalties. & 0.02799 & A noisy batch threshold destabilized the global
+  ordering; directly optimizing an approximate tail did not reproduce the leaderboard
+  operating point. \\
+  E031 & Weak color jitter plus 25\% chance of one JPEG, resize, blur, or gamma
+  degradation. & 0.02970 & Generic capture degradation erased or randomized useful
+  forensic evidence more than it removed shortcuts. \\
+  E032--E033 & Linear calibration of six patch, two group, and final frozen E023
+  logits, identity-initialized after feature standardization. & 0.00415 & A small
+  supervised calibrator can still overfit an unrepresentative split; extra trainable
+  fusion is not automatically safer than the original score. \\
+  E034 & Identity-initialized type-conditioned branch affine plus low-LR continuation.
+  & 0.00362 & Adopted as the new parent, but later audits showed the type transform was
+  nearly identity; credit primarily goes to controlled continuation. \\
+  E035 & Replace four text patches by six overlapping right-side strips and a GAP text
+  head. & 0.03601 & More explicit text coverage strongly harmed transfer. Fixed strip
+  geometry amplified layout dependence. \\
+  E036 & Convert raw E034 logits to average ranks; separately recover public document
+  type from thumbnails. & 0.00383 & Sigmoid saturation created ties, but rank conversion
+  still degraded the score. Type-aware and default outputs were almost identical. \\
+  E037 & Freeze backbone and train only 2,335 fusion/type parameters on all data for
+  one epoch. & -- & Produced only a very small reordering; retained as a diagnostic,
+  not worth a leaderboard slot. \\
+  E038 & Continue the full model on all data with backbone LR $2\times10^{-6}$ and
+  head LR $10^{-5}$. & 0.00392 / 0.00426 & Half and full epoch both lost to E034, with
+  longer training worse despite lower overlap loss. Ordinary BCE continuation memorized
+  known templates. \\
+  E039 & Label smoothing 0.002 during half-epoch continuation. & -- & Even tiny
+  smoothing compressed highly separated logits and substantially changed the ranking;
+  rejected before submission. \\
+  E040 & Low-weight hard-pair ranking on the hardest 50\% of each class. & 0.00361 &
+  Small but positive gain; became the common parent for subsequent OOD regularizers. \\
+  E041 & Inference-only sigmoid temperatures 0.90 and 0.75. & 0.00362 / 0.00392 &
+  Stronger saturation did not help. The original FP32 sigmoid was retained. \\
+  E042 & Ultra-low-LR continuation from the already degraded E038 model with a new
+  seed. & -- & An essentially perfect overlap diagnostic accompanied further public
+  reordering; stopped as more of the same overfit direction. \\
+  E043 & Increase hard ratio to 0.75 and pair weight to 0.02. & 0.00366 & The ranking
+  objective had already crossed its useful strength; retained E040 settings. \\
+  E044c & Independently remove 2\% of patch evidence while keeping one patch per group.
+  & 0.00305 & First substantial gain. Missing-evidence training was more effective than
+  pixel-space distortion. \\
+  E045 & Weak whole-image layout jitter: 80\% affine, $\pm3$\% translation,
+  0.97--1.03 scale, $\pm1^\circ$ rotation. & 0.00432 & Perturbing coordinates damaged
+  useful aligned evidence; semantic evidence dropout was preferable. \\
+  E046 & Region dropout 1\%. & 0.00328 & Positive but weaker than 2\%; regularization
+  was under-dosed. \\
+  E047 & Region dropout 2\%, independent seed. & 0.00300 & Reproduced E044c: 99.81\%
+  of public logit changes relative to E040 had the same direction. \\
+  E048 & Region dropout 3\%. & 0.00305 & No improvement beyond 2\%; stopped the dose
+  scan near its plateau. \\
+  E049 & A second half-epoch from E044c with 1\% dropout and ultra-low LR. & 0.00339 &
+  Extra continuation mainly amplified the previous change and hurt generalization. \\
+  E050 & From E040, combine 2\% region dropout with 5\% specialized-head residual
+  dropout. & \textbf{0.00286} & Best single checkpoint. Head-level fallback added a
+  distinct robustness signal beyond location dropout. \\
+  E051 / E051b & Same-type bona-fide local splice covering 10--25\% of the image;
+  probabilities 3\% and 0.5\%. & aborted / 0.00305 & At 3\%, synthetic positives
+  dominated gradients; 0.5\% was stable but did not beat E050 or plain 2\% dropout. \\
+  \bottomrule
+\end{longtable}
+\normalsize
+
+The progression supports four general conclusions. Auxiliary objectives derived from
+the local split were risky because that split did not reproduce the public tail.
+Aggressive pixel or geometry augmentation could destroy the same high-frequency cues
+needed for forensics. More training was not inherently beneficial: three separate
+continuation experiments reduced an overlap diagnostic while worsening public ranking.
+The successful interventions were instead low-strength and structural---hard-example
+ordering, occasional loss of regional evidence, and occasional fallback from a
+layout-specialized head to a common detector.
 
 \subsection{Submission score}
-The model produces one image logit. The submission label is its FP32 sigmoid
-probability, so larger values indicate greater confidence that the document is
-fraudulent. No rank conversion, temperature scaling, test-time augmentation, or
-ensemble averaging is applied to the selected submission.
+The released model emits one FP32 logit and writes its sigmoid probability as the
+submission label; larger values indicate greater attack confidence. Raw logits are
+retained for diagnostics and metric computation, because FP16/FP32 sigmoid saturation
+can create score ties at high confidence. Nevertheless, the selected submission uses
+the natural probability, not ranks. No temperature scaling, test-time augmentation,
+fold averaging, checkpoint averaging, or model ensemble is applied.
 
 \section{Data}
 \label{sec:data}
@@ -168,7 +466,7 @@ On an NVIDIA RTX 4090 24 GB GPU, complete inference took approximately 23 minute
 \section{Results}
 \label{sec:results}
 
-\begin{table}[h]
+\begin{table}[htbp]
   \centering
   \caption{Selected single-model leaderboard results.}
   \label{tab:results}
@@ -226,7 +524,7 @@ reproducibility template.
 
 \appendix
 \section{Final E050 hyperparameters}
-\begin{table}[h]
+\begin{table}[htbp]
   \centering
   \small
   \begin{tabular}{ll}
@@ -235,17 +533,74 @@ reproducibility template.
     \midrule
     Canvas / grid & $1536\times960$ / $2\times3$ \\
     Patch size & $480\times512$ \\
+    Portrait / text indices & $\{0,3\}$ / $\{1,2,4,5\}$ (row-major) \\
+    Backbone & \texttt{convnext\_tiny.fb\_in1k} \\
+    Text head & 4 stripes, mean of top 2 logits \\
+    Group / final pooling & stable logit-space noisy-OR \\
+    Parent checkpoint & E040 step 3,468 \\
     Batch size & 10 \\
     Maximum steps & 3,468 (approximately 0.5 epoch) \\
     Backbone learning rate & $10^{-6}$ \\
     Head/type learning rate & $5\times10^{-6}$ \\
     Weight decay & $10^{-4}$ \\
+    Scheduler / AMP & cosine / enabled \\
+    Image augmentation & weak color jitter only \\
     Region dropout & 0.02 \\
     Head residual dropout & 0.05 \\
-    Hard-pair loss weight & 0.01 \\
+    Hard-pair loss & weight 0.01, ratio 0.5, margin 1, temperature 2 \\
+    Type-affine regularization & 0.001 \\
     Seed & 2032 \\
     \bottomrule
   \end{tabular}
 \end{table}
+
+\section{Implementation map for study and modification}
+The following map connects the mathematical description to the frozen source tree.
+It is useful when replacing one component while keeping the rest of E050 fixed.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabular}{p{4.0cm}p{9.2cm}}
+    \toprule
+    Component & Frozen implementation \\
+    \midrule
+    Letterbox and six-patch transform &
+    \path{src/dataset.py}: \texttt{letterbox\_image} and
+    \texttt{HighresPatchTransform} \\
+    Same-type splice diagnostic &
+    \path{src/dataset.py}: \texttt{FREUIDDataset} same-type splice helpers \\
+    Shared backbone and patch heads &
+    \path{src/model.py}: \texttt{TimmFeatureBackbone}, \texttt{GapLogitHead}, and
+    \texttt{StripeTextHead} \\
+    Stable noisy-OR &
+    \path{src/model.py}: \texttt{noisy\_or\_logits} \\
+    Hierarchical MIL and type affine &
+    \path{src/model.py}: \texttt{RegionMILModel.forward} and
+    \texttt{\_compute\_group\_logits} \\
+    Region evidence dropout &
+    \path{src/model.py}: \texttt{\_apply\_region\_dropout} \\
+    Specialized residual dropout &
+    \path{src/model.py}: common/specialized head-combination helper \\
+    Hard-pair and complete loss &
+    \path{src/train.py}: \texttt{hard\_pair\_ranking\_loss} and
+    \texttt{compute\_training\_loss} \\
+    Differential optimizer groups &
+    \path{src/train.py}: \texttt{build\_optimizer} \\
+    Public type sidecar &
+    \path{src/predict_document_types.py}: low-resolution logistic classifier \\
+    Final experiment definition &
+    \path{configs/e050_e040_patch_dropout_p02_head_residual_p05_seed2032_halfep.yaml} \\
+    Released private inference &
+    \path{configs/e059_e050_released_private_inference.yaml} and
+    \path{src/infer.py} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+For controlled extensions, the safest pattern is to copy E050's YAML, change one
+default-off mechanism, initialize from the same E040 parent, and retain a unique run
+directory. Starting from an E050/E044c child tests a second continuation as well as
+the new mechanism and therefore confounds the comparison, as E049 demonstrated.
 
 \end{document}

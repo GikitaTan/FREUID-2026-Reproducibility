@@ -1,8 +1,15 @@
-# FREUID 2026 reproducibility package
+# FREUID 2026 project archive and reproducibility guide
 
 This repository contains the source code and configurations for the selected
 single-model E050 submission to the FREUID Challenge 2026. The selected public
 leaderboard score was **0.00286** (lower is better).
+
+Beyond the frozen submission path, the repository is intentionally maintained as a
+study archive. `EXPERIMENTS.md` preserves successful and failed trials, the numbered
+YAML files make the model lineage inspectable, and the technical report explains the
+post-E027 development in detail. The release checkpoint is the shortest reproduction
+path; the rest of the repository is meant to support understanding, modification,
+and reuse.
 
 - Repository: <https://github.com/GikitaTan/FREUID-2026-Reproducibility>
 - Frozen code tag: `reproducibility-code-freeze`

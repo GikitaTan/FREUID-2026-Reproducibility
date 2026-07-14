@@ -1,12 +1,28 @@
-# The FREUID Challenge 2026 - IJCAI-ECAI
+# FREUID 2026 document-fraud research archive
 
-> **Reproducibility package:** see [REPRODUCIBILITY.md](REPRODUCIBILITY.md) for
-> the frozen E050 code, final checkpoint, official data layout, and exact native
-> inference command. The technical report is available under [`report/`](report/).
+> **项目定位：** 这个仓库既保存 FREUID Challenge 2026 的 E050 单模型复现，
+> 也作为一个可长期学习的高分辨率证件欺诈检测研究档案。它有意保留失败实验、
+> 中间配置、诊断工具和设计决策，而不是只包含一次比赛提交所需的最小代码。
+
+最终 checkpoint、官方数据布局和原生 Python 推理命令见
+[REPRODUCIBILITY.md](REPRODUCIBILITY.md)。详细模型公式、E027 之后的实验演化、
+失败原因和最终 E050 训练流程见 [`report/`](report/) 中的技术报告。
+
+## 建议阅读顺序
+
+1. [`report/freuid_technical_report.pdf`](report/freuid_technical_report.pdf)：从
+   输入切块、模型公式、损失函数到 E027--E051 的完整技术复盘。
+2. [`EXPERIMENTS.md`](EXPERIMENTS.md)：逐实验的运行记录、路径、指标和结论。
+3. [`configs/`](configs/)：每个实验的可执行超参数；重点比较 E023、E034、
+   E040、E044c 和 E050。
+4. [`src/model.py`](src/model.py)、[`src/train.py`](src/train.py) 和
+   [`src/dataset.py`](src/dataset.py)：分别对应模型前向、训练目标与数据变换。
+5. [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md)：下载发布权重并复现最终推理。
 
 ## 项目目标
 
-本项目用于参加 Kaggle 比赛 **The FREUID Challenge 2026 - IJCAI-ECAI**。
+本项目最初用于参加 Kaggle 比赛 **The FREUID Challenge 2026 - IJCAI-ECAI**，
+现在同时保留为个人研究与学习项目。
 任务是身份文件欺诈检测：根据证件图像判断样本是真实/正常（bona fide），
 还是欺诈/伪造/攻击（attack）。
 
