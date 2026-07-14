@@ -6,7 +6,7 @@ leaderboard score was **0.00286** (lower is better).
 
 - Repository: <https://github.com/GikitaTan/FREUID-2026-Reproducibility>
 - Frozen code tag: `reproducibility-code-freeze`
-- Frozen code commit: `CODE_COMMIT_SHA`
+- Frozen code commit: `985854b67636fd7672ab1d4c615ead88922812d9`
 - Final checkpoint release: `e050-final`
 - License: MIT
 
