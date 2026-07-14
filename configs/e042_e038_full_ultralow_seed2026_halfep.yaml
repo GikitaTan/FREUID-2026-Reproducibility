@@ -1,0 +1,64 @@
+seed: 2026
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  num_workers: 8
+  persistent_workers: false
+  input_mode: highres_patch
+  augmentation: weak
+  type_column: type
+  type_to_id:
+    BENIN/DL: 0
+    EGYPT/DL: 1
+    GUINEA/DL: 2
+    MAURITIUS/ID: 3
+    MOZAMBIQUE/DL: 4
+    __GLOBAL_DEFAULT__: 5
+  default_type_id: 5
+  highres: {canvas_width: 1536, canvas_height: 960, patch_rows: 2, patch_columns: 3}
+model:
+  type: region_mil
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  in_chans: 3
+  weights_cache_dir: outputs/shared/model_cache
+  mil:
+    pooling: noisy_or
+    group_pooling: two_branch_affine_noisy_or
+    top_k: 2
+    head_dropout: 0.0
+    type_conditioned_affine: true
+    type_count: 6
+    default_type_id: 5
+    text_head: {type: stripe, stripes: 4, top_k: 2}
+train:
+  epochs: 1
+  batch_size: 10
+  learning_rate: 0.000002
+  weight_decay: 0.0001
+  validation_fraction: 0.2
+  include_validation_in_training: true
+  device: cuda
+  amp: true
+  scheduler: cosine
+  max_steps: 3468
+  validation_interval_steps: 3468
+  log_interval: 200
+  save_validation_debug: true
+  save_first_n_step_checkpoints: 1
+  auto_infer_validation_checkpoints: true
+  initial_checkpoint: outputs/runs/e038_e034_full_data_low_lr_1ep_v1/checkpoints/steps/validation_002_step_006936.pt
+  initial_required_missing_keys: []
+  type_regularization_weight: 0.001
+  differential_learning_rates: {backbone: 0.0000005, existing: 0.000002, type_affine: 0.000002}
+inference:
+  batch_size: 10
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+  save_debug_csv: true
+  public_metadata_csv: outputs/shared/public_document_types.csv
+output:
+  root: outputs
+  experiment_name: e042_e038_full_ultralow_seed2026_halfep

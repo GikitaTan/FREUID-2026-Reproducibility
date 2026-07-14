@@ -1,0 +1,9 @@
+seed: 2032
+inference:
+  batch_size: 10
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+  save_debug_csv: false
+  public_metadata_csv: outputs/shared/public_document_types.csv
+  private_test_dir: data/private_release/private_test/private_test

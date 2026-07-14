@@ -1,0 +1,73 @@
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  num_workers: 8
+  input_mode: portrait_text_strips
+  augmentation: weak
+  type_column: type
+  type_to_id:
+    BENIN/DL: 0
+    EGYPT/DL: 1
+    GUINEA/DL: 2
+    MAURITIUS/ID: 3
+    MOZAMBIQUE/DL: 4
+    __GLOBAL_DEFAULT__: 5
+  default_type_id: 5
+  highres:
+    canvas_width: 1536
+    canvas_height: 960
+
+model:
+  type: portrait_text_strip_mil
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  in_chans: 3
+  weights_cache_dir: outputs/shared/model_cache
+  mil:
+    group_pooling: two_branch_affine_noisy_or
+    head_dropout: 0.0
+    type_conditioned_affine: true
+    type_count: 6
+    default_type_id: 5
+
+train:
+  epochs: 5
+  batch_size: 10
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  validation_fraction: 0.2
+  device: cuda
+  amp: true
+  scheduler: cosine
+  max_steps: 27745
+  validation_interval_steps: 2775
+  log_interval: 200
+  max_train_batches: null
+  max_validation_batches: null
+  save_validation_debug: true
+  save_first_n_step_checkpoints: 10
+  auto_infer_validation_checkpoints: true
+  initial_checkpoint: outputs/runs/e034_e023_type_conditioned_affine_5ep_halfval_v1/checkpoints/best.pt
+  initial_allowed_unexpected_prefixes:
+    - text_head.
+  initial_required_missing_keys: []
+  freeze_original_until_step: 2775
+  type_regularization_weight: 0.001
+  differential_learning_rates:
+    backbone: 0.00001
+    existing: 0.00005
+    type_affine: 0.0003
+
+inference:
+  batch_size: 10
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+  save_debug_csv: true
+
+output:
+  root: outputs
+  experiment_name: e035_e034_portrait_text6strip_gap_5ep_halfval

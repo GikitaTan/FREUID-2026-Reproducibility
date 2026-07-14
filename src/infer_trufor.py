@@ -162,6 +162,8 @@ def run(args: argparse.Namespace) -> Path:
         raise ValueError("--private-fill-value must be between 0 and 1")
     if args.flush_every < 1:
         raise ValueError("--flush-every must be positive")
+    if args.max_images is not None and args.max_images <= 0:
+        raise ValueError("--max-images must be positive")
 
     source_dir = args.source_dir.resolve()
     weights_path = args.weights.resolve()
@@ -195,6 +197,16 @@ def run(args: argparse.Namespace) -> Path:
         previous = pd.read_csv(score_path)
         if previous["id"].duplicated().any():
             raise ValueError(f"Duplicate IDs in resumable score file: {score_path}")
+        stale_ids = set(previous["id"].astype(str)) - local_ids
+        if stale_ids:
+            raise ValueError(
+                f"Resumable score file contains {len(stale_ids)} non-local IDs"
+            )
+        if (
+            previous["label"].isna().any()
+            or not previous["label"].between(0.0, 1.0).all()
+        ):
+            raise ValueError(f"Invalid probabilities in resumable score file: {score_path}")
         records = previous[["id", "label", "seconds"]].to_dict("records")
         completed = set(previous["id"])
 
@@ -203,6 +215,8 @@ def run(args: argparse.Namespace) -> Path:
         pending = pending[: args.max_images]
 
     device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is not available")
     model, checkpoint_metadata = load_trufor(
         source_dir=source_dir,
         weights_path=weights_path,

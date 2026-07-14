@@ -1,0 +1,76 @@
+seed: 2033
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  num_workers: 8
+  persistent_workers: false
+  input_mode: highres_patch
+  augmentation: weak
+  same_type_bona_fide_splice:
+    enabled: true
+    probability: 0.03
+    min_area_fraction: 0.10
+    max_area_fraction: 0.25
+  type_column: type
+  type_to_id:
+    BENIN/DL: 0
+    EGYPT/DL: 1
+    GUINEA/DL: 2
+    MAURITIUS/ID: 3
+    MOZAMBIQUE/DL: 4
+    __GLOBAL_DEFAULT__: 5
+  default_type_id: 5
+  highres: {canvas_width: 1536, canvas_height: 960, patch_rows: 2, patch_columns: 3}
+model:
+  type: region_mil
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  in_chans: 3
+  weights_cache_dir: outputs/shared/model_cache
+  mil:
+    pooling: noisy_or
+    group_pooling: two_branch_affine_noisy_or
+    top_k: 2
+    head_dropout: 0.0
+    region_dropout_p: 0.02
+    type_conditioned_affine: true
+    type_count: 6
+    default_type_id: 5
+    text_head: {type: stripe, stripes: 4, top_k: 2}
+train:
+  epochs: 1
+  batch_size: 10
+  learning_rate: 0.000005
+  weight_decay: 0.0001
+  validation_fraction: 0.2
+  include_validation_in_training: true
+  device: cuda
+  amp: true
+  scheduler: cosine
+  max_steps: 3468
+  validation_interval_steps: 3468
+  log_interval: 200
+  save_validation_debug: true
+  save_first_n_step_checkpoints: 1
+  auto_infer_validation_checkpoints: true
+  initial_checkpoint: outputs/runs/e040_e034_full_data_hard_pair_halfep_v1/checkpoints/steps/validation_001_step_003468.pt
+  initial_required_missing_keys: []
+  hard_pair_ranking_loss:
+    enabled: true
+    weight: 0.01
+    hard_ratio: 0.5
+    margin: 1.0
+    temperature: 2.0
+  type_regularization_weight: 0.001
+  differential_learning_rates: {backbone: 0.000001, existing: 0.000005, type_affine: 0.000005}
+inference:
+  batch_size: 10
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+  save_debug_csv: true
+  public_metadata_csv: outputs/shared/public_document_types.csv
+output:
+  root: outputs
+  experiment_name: e051_e040_patch_dropout_p02_local_splice_p03_seed2033_halfep

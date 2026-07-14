@@ -6,6 +6,7 @@ import argparse
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import platform
 import time
@@ -14,6 +15,7 @@ from typing import Any
 import pandas as pd
 import torch
 from torch import nn
+import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
 
@@ -24,7 +26,6 @@ from .utils import (
     append_jsonl,
     build_logger,
     create_run_paths,
-    ensure_dir,
     load_yaml,
     run_paths_from_checkpoint,
     save_checkpoint,
@@ -72,6 +73,14 @@ def build_data_pipeline(config: dict[str, Any]) -> tuple[Any, Any]:
         for value in data_config.get("green_noise_std", (0.25, 1.0))
     )
     highres_config = data_config.get("highres", {})
+    splice_config = data_config.get("same_type_bona_fide_splice", {})
+    if not isinstance(splice_config, dict):
+        raise ValueError("data.same_type_bona_fide_splice must be a mapping")
+    splice_enabled = bool(splice_config.get("enabled", False))
+    splice_area_range = (
+        float(splice_config.get("min_area_fraction", 0.10)),
+        float(splice_config.get("max_area_fraction", 0.25)),
+    )
     return build_train_validation_loaders(
         csv_path=data_config.get("train_csv", "data/train_labels.csv"),
         data_root=data_config.get("root", "data"),
@@ -100,6 +109,17 @@ def build_data_pipeline(config: dict[str, Any]) -> tuple[Any, Any]:
         highres_canvas_height=int(highres_config.get("canvas_height", 960)),
         patch_rows=int(highres_config.get("patch_rows", 2)),
         patch_columns=int(highres_config.get("patch_columns", 3)),
+        type_to_id=data_config.get("type_to_id"),
+        default_type_id=data_config.get("default_type_id"),
+        include_validation_in_training=bool(
+            train_config.get("include_validation_in_training", False)
+        ),
+        same_type_splice_probability=(
+            float(splice_config.get("probability", 0.03))
+            if splice_enabled
+            else 0.0
+        ),
+        same_type_splice_area_range=splice_area_range,
     )
 
 
@@ -114,12 +134,12 @@ def smoke_test_data_pipeline(config: dict[str, Any]) -> None:
     logger.info(
         "Train split: %s rows; batch image shape: %s",
         len(train_loader.dataset),
-        tuple(train_batch["image"].shape),
+        describe_images(train_batch["image"]),
     )
     logger.info(
         "Validation split: %s rows; batch image shape: %s",
         len(validation_loader.dataset),
-        tuple(validation_batch["image"].shape),
+        describe_images(validation_batch["image"]),
     )
     logger.info(
         "Batch label dtype: %s; train labels: %s",
@@ -147,10 +167,77 @@ def autocast_context(device: torch.device, enabled: bool) -> Any:
     return nullcontext()
 
 
+def move_images_to_device(images: Any, device: torch.device) -> Any:
+    """Move tensor or named multi-resolution image batches to a device."""
+
+    if isinstance(images, torch.Tensor):
+        return images.to(device, non_blocking=True)
+    if isinstance(images, dict):
+        return {
+            key: move_images_to_device(value, device)
+            for key, value in images.items()
+        }
+    raise TypeError(f"Unsupported image batch type: {type(images)!r}")
+
+
+def describe_images(images: Any) -> Any:
+    """Return tensor shapes without assuming a fixed high-resolution layout."""
+
+    if isinstance(images, torch.Tensor):
+        return tuple(images.shape)
+    if isinstance(images, dict):
+        return {key: describe_images(value) for key, value in images.items()}
+    return type(images).__name__
+
+
 def limit_reached(batch_index: int, maximum_batches: int | None) -> bool:
     """Return whether a debug batch limit has been reached."""
 
     return maximum_batches is not None and batch_index >= maximum_batches
+
+
+def restore_scheduler_state(
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    state: dict[str, Any],
+    target_length: int,
+) -> None:
+    """Restore a scheduler while honoring an explicitly extended run length."""
+
+    if target_length <= 0:
+        raise ValueError("Scheduler target length must be positive")
+    scheduler.load_state_dict(state)
+    if not isinstance(scheduler, CosineAnnealingLR):
+        return
+    if scheduler.T_max == target_length:
+        return
+
+    scheduler.T_max = target_length
+    progress = min(max(scheduler.last_epoch, 0), target_length)
+    learning_rates = [
+        scheduler.eta_min
+        + (base_lr - scheduler.eta_min)
+        * (1.0 + math.cos(math.pi * progress / target_length))
+        / 2.0
+        for base_lr in scheduler.base_lrs
+    ]
+    for parameter_group, learning_rate in zip(
+        scheduler.optimizer.param_groups,
+        learning_rates,
+    ):
+        parameter_group["lr"] = learning_rate
+    scheduler._last_lr = learning_rates
+
+
+def count_step_validations(metrics_path: Path) -> int:
+    """Count completed step-based validations in an existing run log."""
+
+    if not metrics_path.is_file():
+        return 0
+    count = 0
+    for line in metrics_path.read_text(encoding="utf-8").splitlines():
+        if line.strip() and "step" in json.loads(line):
+            count += 1
+    return count
 
 
 def extract_image_logits(output: Any) -> torch.Tensor:
@@ -177,12 +264,188 @@ def extract_image_logits(output: Any) -> torch.Tensor:
 
 def forward_image_logits(
     model: nn.Module,
-    images: torch.Tensor,
+    images: Any,
+    type_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, Any]:
     """Run a model and return image-level logits plus the raw output."""
 
-    output = model(images)
+    output = model(images, type_ids=type_ids) if type_ids is not None else model(images)
     return extract_image_logits(output), output
+
+
+def negative_region_auxiliary_loss(
+    raw_output: Any,
+    targets: torch.Tensor,
+) -> torch.Tensor:
+    """Penalize group and patch logits on bona-fide samples only."""
+
+    if not isinstance(raw_output, dict):
+        raise ValueError("negative_region_auxiliary_loss requires dict model output")
+    if "group_logits" not in raw_output or "region_logits" not in raw_output:
+        raise ValueError(
+            "negative_region_auxiliary_loss requires group_logits and region_logits"
+        )
+    group_logits = raw_output["group_logits"]
+    region_logits = raw_output["region_logits"]
+    if not isinstance(group_logits, torch.Tensor) or not isinstance(
+        region_logits,
+        torch.Tensor,
+    ):
+        raise TypeError("group_logits and region_logits must be tensors")
+    if group_logits.ndim != 2 or region_logits.ndim != 2:
+        raise ValueError("group_logits and region_logits must have shape [B, N]")
+    if group_logits.shape[0] != targets.shape[0] or region_logits.shape[0] != targets.shape[0]:
+        raise ValueError("Auxiliary logits and targets must have the same batch size")
+    targets_float = targets.float()
+    negative_mask = targets <= 0.5
+    if not bool(negative_mask.any()):
+        return group_logits.float().sum() * 0.0
+
+    negative_group_logits = group_logits[negative_mask].float()
+    negative_region_logits = region_logits[negative_mask].float()
+    group_targets = torch.zeros_like(negative_group_logits)
+    region_targets = torch.zeros_like(negative_region_logits)
+
+    group_loss = F.binary_cross_entropy_with_logits(
+        negative_group_logits,
+        group_targets,
+        reduction="none",
+    ).sum(dim=1)
+    region_loss = F.binary_cross_entropy_with_logits(
+        negative_region_logits,
+        region_targets,
+        reduction="none",
+    ).mean(dim=1)
+    per_sample_loss = torch.zeros_like(targets_float)
+    per_sample_loss[negative_mask] = group_loss + region_loss
+    return per_sample_loss.mean()
+
+
+def topk_mean(values: torch.Tensor, ratio: float) -> torch.Tensor:
+    """Mean over the largest ratio of a 1D tensor, with at least one value."""
+
+    if not 0.0 < ratio <= 1.0:
+        raise ValueError("ratio must be in (0, 1]")
+    if values.ndim != 1:
+        values = values.flatten()
+    if values.numel() == 0:
+        return values.sum()
+    k = min(math.ceil(values.numel() * ratio), values.numel())
+    return values.topk(k).values.mean()
+
+
+def soft_threshold_auxiliary_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    config: dict[str, Any],
+) -> torch.Tensor:
+    """Separate fake logits from the batch genuine 99% threshold."""
+
+    genuine_mask = targets <= 0.5
+    if not bool(genuine_mask.any()):
+        return logits.float().sum() * 0.0
+
+    logits_float = logits.float()
+    genuine_logits = logits_float[genuine_mask]
+    fake_logits = logits_float[targets > 0.5]
+    threshold = torch.quantile(genuine_logits.detach(), 0.99)
+
+    margin = float(config.get("margin", 0.5))
+    lambda_genuine_tail = float(config.get("lambda_genuine_tail", 0.05))
+    lambda_fake_margin = float(config.get("lambda_fake_margin", 0.1))
+    topk_genuine_ratio = float(config.get("topk_genuine_ratio", 0.05))
+    if margin < 0.0:
+        raise ValueError("soft-threshold margin must be non-negative")
+    if lambda_genuine_tail < 0.0 or lambda_fake_margin < 0.0:
+        raise ValueError("soft-threshold loss weights must be non-negative")
+
+    genuine_tail_loss = topk_mean(
+        F.softplus(genuine_logits - threshold),
+        topk_genuine_ratio,
+    )
+    if fake_logits.numel() == 0:
+        fake_margin_loss = logits_float.sum() * 0.0
+    else:
+        fake_margin_loss = F.softplus(threshold + margin - fake_logits).mean()
+
+    return (
+        lambda_genuine_tail * genuine_tail_loss
+        + lambda_fake_margin * fake_margin_loss
+    )
+
+
+def hard_pair_ranking_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    config: dict[str, Any],
+) -> torch.Tensor:
+    """Rank the hardest bona-fide/attack pairs within each training batch."""
+
+    logits_float = logits.float()
+    genuine = logits_float[targets <= 0.5]
+    attacks = logits_float[targets > 0.5]
+    if genuine.numel() == 0 or attacks.numel() == 0:
+        return logits_float.sum() * 0.0
+    ratio = float(config.get("hard_ratio", 0.5))
+    margin = float(config.get("margin", 1.0))
+    temperature = float(config.get("temperature", 2.0))
+    weight = float(config.get("weight", 0.01))
+    if not 0.0 < ratio <= 1.0:
+        raise ValueError("hard-pair hard_ratio must be in (0, 1]")
+    if margin < 0.0 or temperature <= 0.0 or weight < 0.0:
+        raise ValueError(
+            "hard-pair margin/weight must be non-negative and temperature positive"
+        )
+    genuine_count = min(math.ceil(genuine.numel() * ratio), genuine.numel())
+    attack_count = min(math.ceil(attacks.numel() * ratio), attacks.numel())
+    hardest_genuine = genuine.topk(genuine_count, largest=True).values
+    hardest_attacks = attacks.topk(attack_count, largest=False).values
+    separation = hardest_attacks[:, None] - hardest_genuine[None, :]
+    pair_loss = (
+        F.softplus((margin - separation) / temperature) * temperature
+    ).mean()
+    return weight * pair_loss
+
+
+def compute_training_loss(
+    logits: torch.Tensor,
+    raw_output: Any,
+    targets: torch.Tensor,
+    criterion: nn.Module,
+    negative_region_loss_weight: float = 0.0,
+    soft_threshold_config: dict[str, Any] | None = None,
+    type_regularization_weight: float = 0.0,
+    model: nn.Module | None = None,
+    label_smoothing: float = 0.0,
+    hard_pair_config: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """Compute image BCE plus optional auxiliary losses."""
+
+    if not 0.0 <= label_smoothing < 1.0:
+        raise ValueError("label_smoothing must be in [0, 1)")
+    if label_smoothing > 0.0:
+        smoothed_targets = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
+        loss = F.binary_cross_entropy_with_logits(logits, smoothed_targets)
+    else:
+        loss = criterion(logits, targets)
+    if negative_region_loss_weight > 0.0:
+        loss = loss + negative_region_loss_weight * negative_region_auxiliary_loss(
+            raw_output,
+            targets,
+        )
+    if soft_threshold_config and bool(soft_threshold_config.get("enabled", True)):
+        loss = loss + soft_threshold_auxiliary_loss(
+            logits,
+            targets,
+            soft_threshold_config,
+        )
+    if hard_pair_config and bool(hard_pair_config.get("enabled", True)):
+        loss = loss + hard_pair_ranking_loss(logits, targets, hard_pair_config)
+    if type_regularization_weight > 0.0:
+        if model is None or not hasattr(model, "type_regularization"):
+            raise ValueError("type regularization requires a type-conditioned model")
+        loss = loss + type_regularization_weight * model.type_regularization()
+    return loss
 
 
 def train_one_epoch(
@@ -196,6 +459,11 @@ def train_one_epoch(
     maximum_batches: int | None = None,
     logger: Any | None = None,
     log_interval: int = 100,
+    negative_region_loss_weight: float = 0.0,
+    soft_threshold_config: dict[str, Any] | None = None,
+    type_regularization_weight: float = 0.0,
+    label_smoothing: float = 0.0,
+    hard_pair_config: dict[str, Any] | None = None,
 ) -> float:
     """Run one optimization epoch and return sample-weighted mean loss."""
 
@@ -208,13 +476,29 @@ def train_one_epoch(
         if limit_reached(batch_index, maximum_batches):
             break
 
-        images = batch["image"].to(device, non_blocking=True)
+        images = move_images_to_device(batch["image"], device)
         targets = batch["label"].to(device, non_blocking=True)
+        type_ids = batch.get("type_id")
+        if isinstance(type_ids, torch.Tensor):
+            type_ids = type_ids.to(device, non_blocking=True)
+        else:
+            type_ids = None
         optimizer.zero_grad(set_to_none=True)
 
         with autocast_context(device, amp_enabled):
-            logits, _ = forward_image_logits(model, images)
-            loss = criterion(logits, targets)
+            logits, raw_output = forward_image_logits(model, images, type_ids)
+            loss = compute_training_loss(
+                logits,
+                raw_output,
+                targets,
+                criterion,
+                negative_region_loss_weight=negative_region_loss_weight,
+                soft_threshold_config=soft_threshold_config,
+                type_regularization_weight=type_regularization_weight,
+                model=model,
+                label_smoothing=label_smoothing,
+                hard_pair_config=hard_pair_config,
+            )
 
         scaler.scale(loss).backward()
         scaler.step(optimizer)
@@ -270,10 +554,15 @@ def validate(
         if limit_reached(batch_index, maximum_batches):
             break
 
-        images = batch["image"].to(device, non_blocking=True)
+        images = move_images_to_device(batch["image"], device)
         targets = batch["label"].to(device, non_blocking=True)
+        type_ids = batch.get("type_id")
+        if isinstance(type_ids, torch.Tensor):
+            type_ids = type_ids.to(device, non_blocking=True)
+        else:
+            type_ids = None
         with autocast_context(device, amp_enabled):
-            logits, raw_output = forward_image_logits(model, images)
+            logits, raw_output = forward_image_logits(model, images, type_ids)
             loss = criterion(logits, targets)
 
         # Ranking metrics are invariant to sigmoid. Raw FP32 logits avoid the
@@ -309,6 +598,17 @@ def validate(
                 row: dict[str, Any] = {
                     "image_id": image_id,
                     "target": float(targets[row_index].detach().cpu()),
+                    "type": (
+                        str(batch["type"][row_index])
+                        if "type" in batch
+                        else "__GLOBAL_DEFAULT__"
+                    ),
+                    "type_id": (
+                        int(type_ids[row_index].detach().cpu())
+                        if type_ids is not None
+                        else -1
+                    ),
+                    "final_logit": float(scores[row_index]),
                     "final_prob": float(probabilities[row_index]),
                     "local_mil_prob": float(local_probs[row_index]),
                     "global_prob": float(global_probs[row_index]),
@@ -318,15 +618,36 @@ def validate(
                         row[f"r{region_index + 1}_prob"] = float(
                             region_probs[row_index, region_index]
                         )
+                if isinstance(raw_output, dict) and "portrait_group_logits" in raw_output:
+                    row["portrait_group_logit"] = float(
+                        raw_output["portrait_group_logits"][row_index]
+                        .detach().float().cpu()
+                    )
+                    row["text_group_logit"] = float(
+                        raw_output["text_group_logits"][row_index]
+                        .detach().float().cpu()
+                    )
+                for output_key, csv_key in (
+                    ("portrait_group_calibrated_logits", "portrait_calibrated_logit"),
+                    ("text_group_calibrated_logits", "text_calibrated_logit"),
+                    ("type_portrait_log_scale", "type_portrait_log_scale"),
+                    ("type_portrait_bias", "type_portrait_bias"),
+                    ("type_text_log_scale", "type_text_log_scale"),
+                    ("type_text_bias", "type_text_bias"),
+                ):
+                    if isinstance(raw_output, dict) and output_key in raw_output:
+                        row[csv_key] = float(
+                            raw_output[output_key][row_index].detach().float().cpu()
+                        )
                 debug_rows.append(row)
 
     if total_samples == 0:
         raise RuntimeError("Validation loader produced no samples")
 
     results = {"loss": total_loss / total_samples}
-    try:
+    if len(set(all_targets)) >= 2:
         results.update(compute_binary_metrics(all_targets, all_scores))
-    except ValueError:
+    else:
         # Tiny debug runs may contain only one class. Full validation must not.
         results.update(
             {
@@ -340,8 +661,139 @@ def validate(
         )
     if debug_output_path is not None:
         debug_output_path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(debug_rows).to_csv(debug_output_path, index=False)
+        debug_frame = pd.DataFrame(debug_rows)
+        debug_frame.to_csv(debug_output_path, index=False)
+        if not debug_frame.empty and "type" in debug_frame:
+            type_stats = (
+                debug_frame.assign(
+                    label_name=debug_frame["target"].map(
+                        {0.0: "genuine", 1.0: "fake"}
+                    )
+                )
+                .groupby(["type", "type_id", "label_name"], dropna=False)
+                .agg(
+                    samples=("image_id", "size"),
+                    final_logit_mean=("final_logit", "mean"),
+                    final_logit_std=("final_logit", "std"),
+                    final_prob_mean=("final_prob", "mean"),
+                    final_prob_min=("final_prob", "min"),
+                    final_prob_max=("final_prob", "max"),
+                )
+                .reset_index()
+            )
+            type_stats.to_csv(
+                debug_output_path.with_name(
+                    f"{debug_output_path.stem}_type_stats.csv"
+                ),
+                index=False,
+            )
     return results
+
+
+def load_initial_weights_with_type_affine(
+    model: nn.Module,
+    checkpoint_path: Path,
+    allowed_unexpected_prefixes: tuple[str, ...] = (),
+    required_missing_keys: tuple[str, ...] = (
+        "type_portrait_log_scale",
+        "type_portrait_bias",
+        "type_text_log_scale",
+        "type_text_bias",
+    ),
+) -> None:
+    """Load a compatible base checkpoint with explicit type/text exceptions."""
+
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    state = checkpoint.get("model")
+    if not isinstance(state, dict):
+        raise ValueError(f"Checkpoint has no model state: {checkpoint_path}")
+    result = model.load_state_dict(state, strict=False)
+    allowed_missing = set(required_missing_keys)
+    missing = set(result.missing_keys)
+    unexpected = set(result.unexpected_keys)
+    allowed_unexpected = {
+        key
+        for key in unexpected
+        if key.startswith(allowed_unexpected_prefixes)
+    }
+    if missing != allowed_missing or unexpected != allowed_unexpected:
+        raise RuntimeError(
+            "Initial checkpoint is not an exact architecture match: "
+            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
+
+
+def build_optimizer(model: nn.Module, train_config: dict[str, Any]) -> AdamW:
+    """Build E023-compatible AdamW or its explicit type-calibration LR groups."""
+
+    differential = train_config.get("differential_learning_rates")
+    weight_decay = float(train_config.get("weight_decay", 1e-4))
+    if not differential:
+        return AdamW(
+            model.parameters(),
+            lr=float(train_config.get("learning_rate", 1e-4)),
+            weight_decay=weight_decay,
+        )
+    backbone, existing, type_affine = [], [], []
+    for name, parameter in model.named_parameters():
+        if name.startswith("type_"):
+            type_affine.append(parameter)
+        elif name.startswith("backbone."):
+            backbone.append(parameter)
+        else:
+            existing.append(parameter)
+    if not backbone or not existing or not type_affine:
+        raise ValueError("Differential LR requires backbone, existing, and type parameters")
+    learning_rates = {
+        "backbone": float(differential["backbone"]),
+        "existing": float(differential["existing"]),
+        "type_affine": float(differential["type_affine"]),
+    }
+    if any(value < 0.0 for value in learning_rates.values()):
+        raise ValueError("Differential learning rates must be non-negative")
+    named_groups = {
+        "backbone": backbone,
+        "existing": existing,
+        "type_affine": type_affine,
+    }
+    optimizer_groups = []
+    for group_name, parameters in named_groups.items():
+        learning_rate = learning_rates[group_name]
+        if learning_rate == 0.0:
+            for parameter in parameters:
+                parameter.requires_grad_(False)
+            continue
+        optimizer_groups.append({"params": parameters, "lr": learning_rate})
+    if not optimizer_groups:
+        raise ValueError("At least one differential learning rate must be positive")
+    return AdamW(
+        optimizer_groups,
+        weight_decay=weight_decay,
+    )
+
+
+def set_type_affine_only_trainable(model: nn.Module, enabled: bool) -> None:
+    """Freeze/unfreeze original E023 parameters while retaining type-affine terms."""
+
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad = enabled or name.startswith("type_")
+
+
+def infer_validation_checkpoint(
+    config: dict[str, Any],
+    checkpoint_path: Path,
+    validation_index: int,
+    step: int,
+) -> Path:
+    """Create an isolated public submission for one validation checkpoint."""
+
+    from .infer import run_inference
+
+    run_paths = run_paths_from_checkpoint(checkpoint_path)
+    output_path = run_paths.predictions / (
+        f"validation_{validation_index:03d}_step_{step:06d}_submission.csv"
+    )
+    return run_inference(config, checkpoint_path, output_path)
 
 
 def train(
@@ -391,13 +843,39 @@ def train(
     device = select_device(str(train_config.get("device", "auto")))
     model.to(device)
 
+    initial_checkpoint_value = train_config.get("initial_checkpoint")
+    if resume_path is None and initial_checkpoint_value:
+        initial_checkpoint = Path(str(initial_checkpoint_value))
+        if not initial_checkpoint.is_file():
+            raise FileNotFoundError(f"Initial checkpoint not found: {initial_checkpoint}")
+        allowed_prefixes = tuple(
+            str(value)
+            for value in train_config.get("initial_allowed_unexpected_prefixes", [])
+        )
+        required_missing = tuple(
+            str(value)
+            for value in train_config.get(
+                "initial_required_missing_keys",
+                [
+                    "type_portrait_log_scale",
+                    "type_portrait_bias",
+                    "type_text_log_scale",
+                    "type_text_bias",
+                ],
+            )
+        )
+        load_initial_weights_with_type_affine(
+            model,
+            initial_checkpoint,
+            allowed_unexpected_prefixes=allowed_prefixes,
+            required_missing_keys=required_missing,
+        )
+
     criterion = nn.BCEWithLogitsLoss()
-    optimizer = AdamW(
-        model.parameters(),
-        lr=float(train_config.get("learning_rate", 1e-4)),
-        weight_decay=float(train_config.get("weight_decay", 1e-4)),
-    )
+    optimizer = build_optimizer(model, train_config)
     epochs = int(train_config.get("epochs", 10))
+    if epochs <= 0:
+        raise ValueError("train.epochs must be positive")
     max_steps_value = train_config.get("max_steps")
     max_steps = (
         int(max_steps_value) if max_steps_value is not None else None
@@ -408,6 +886,12 @@ def train(
     gradient_accumulation_steps = int(
         train_config.get("gradient_accumulation_steps", 1)
     )
+    if gradient_accumulation_steps <= 0:
+        raise ValueError("gradient_accumulation_steps must be positive")
+    if max_steps is None and gradient_accumulation_steps != 1:
+        raise ValueError(
+            "gradient_accumulation_steps is supported only with step-based training"
+        )
     scheduler_name = str(train_config.get("scheduler", "cosine"))
     if scheduler_name == "cosine":
         scheduler = CosineAnnealingLR(
@@ -434,11 +918,39 @@ def train(
         else None
     )
     log_interval = int(train_config.get("log_interval", 100))
+    negative_region_loss_weight = float(
+        train_config.get("negative_region_loss_weight", 0.0) or 0.0
+    )
+    if negative_region_loss_weight < 0.0:
+        raise ValueError("negative_region_loss_weight must be non-negative")
+    soft_threshold_loss_config = train_config.get("soft_threshold_loss")
+    if soft_threshold_loss_config is not None and not isinstance(
+        soft_threshold_loss_config,
+        dict,
+    ):
+        raise ValueError("train.soft_threshold_loss must be a mapping when set")
+    hard_pair_loss_config = train_config.get("hard_pair_ranking_loss")
+    if hard_pair_loss_config is not None and not isinstance(
+        hard_pair_loss_config,
+        dict,
+    ):
+        raise ValueError("train.hard_pair_ranking_loss must be a mapping when set")
+    label_smoothing = float(train_config.get("label_smoothing", 0.0) or 0.0)
+    if not 0.0 <= label_smoothing < 1.0:
+        raise ValueError("train.label_smoothing must be in [0, 1)")
     save_first_n_epoch_checkpoints = int(
         train_config.get("save_first_n_epoch_checkpoints", 0) or 0
     )
     save_first_n_step_checkpoints = int(
         train_config.get("save_first_n_step_checkpoints", 0) or 0
+    )
+    type_regularization_weight = float(
+        train_config.get("type_regularization_weight", 0.0) or 0.0
+    )
+    if type_regularization_weight < 0.0:
+        raise ValueError("type_regularization_weight must be non-negative")
+    freeze_original_until_step = int(
+        train_config.get("freeze_original_until_step", 0) or 0
     )
 
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
@@ -500,7 +1012,13 @@ def train(
         )
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
-        scheduler.load_state_dict(checkpoint["scheduler"])
+        restore_scheduler_state(
+            scheduler,
+            checkpoint["scheduler"],
+            target_length=max_steps if max_steps is not None else epochs,
+        )
+        if "scaler" in checkpoint:
+            scaler.load_state_dict(checkpoint["scaler"])
         if max_steps is None:
             start_epoch = int(checkpoint["epoch"]) + 1
         else:
@@ -539,23 +1057,36 @@ def train(
                 start_step,
             )
 
+    if freeze_original_until_step > 0:
+        set_type_affine_only_trainable(
+            model,
+            enabled=resume_path is not None and start_step >= freeze_original_until_step,
+        )
+        logger.info(
+            "Type affine warmup: original E023 parameters %s through step %s",
+            "unfrozen" if resume_path is not None and start_step >= freeze_original_until_step else "frozen",
+            freeze_original_until_step,
+        )
+
     if max_steps is not None:
         if max_steps <= 0:
             raise ValueError("max_steps must be positive")
         if validation_interval_steps <= 0:
             raise ValueError("validation_interval_steps must be positive")
-        if gradient_accumulation_steps <= 0:
-            raise ValueError(
-                "gradient_accumulation_steps must be positive"
-            )
-
         model.train()
         train_iterator = iter(train_loader)
         interval_loss = 0.0
         interval_samples = 0
+        interval_steps = 0
         interval_start = time.perf_counter()
-        validation_index = 0
+        validation_index = count_step_validations(run_paths.metrics_file)
         for step in range(start_step + 1, max_steps + 1):
+            if (
+                freeze_original_until_step > 0
+                and step == freeze_original_until_step + 1
+            ):
+                set_type_affine_only_trainable(model, enabled=True)
+                logger.info("Type affine warmup complete; unfroze original E023 parameters")
             optimizer.zero_grad(set_to_none=True)
             step_loss = 0.0
             step_samples = 0
@@ -566,11 +1097,27 @@ def train(
                     train_iterator = iter(train_loader)
                     batch = next(train_iterator)
 
-                images = batch["image"].to(device, non_blocking=True)
+                images = move_images_to_device(batch["image"], device)
                 targets = batch["label"].to(device, non_blocking=True)
+                type_ids = batch.get("type_id")
+                if isinstance(type_ids, torch.Tensor):
+                    type_ids = type_ids.to(device, non_blocking=True)
+                else:
+                    type_ids = None
                 with autocast_context(device, amp_enabled):
-                    logits, _ = forward_image_logits(model, images)
-                    loss = criterion(logits, targets)
+                    logits, raw_output = forward_image_logits(model, images, type_ids)
+                    loss = compute_training_loss(
+                        logits,
+                        raw_output,
+                        targets,
+                        criterion,
+                        negative_region_loss_weight=negative_region_loss_weight,
+                        soft_threshold_config=soft_threshold_loss_config,
+                        type_regularization_weight=type_regularization_weight,
+                        model=model,
+                        label_smoothing=label_smoothing,
+                        hard_pair_config=hard_pair_loss_config,
+                    )
                     scaled_loss = loss / gradient_accumulation_steps
                 scaler.scale(scaled_loss).backward()
                 micro_batch_size = targets.size(0)
@@ -582,6 +1129,7 @@ def train(
 
             interval_loss += step_loss
             interval_samples += step_samples
+            interval_steps += 1
             if log_interval > 0 and step % log_interval == 0:
                 elapsed = time.perf_counter() - interval_start
                 logger.info(
@@ -590,8 +1138,7 @@ def train(
                     step,
                     max_steps,
                     interval_loss / max(interval_samples, 1),
-                    min(validation_interval_steps, step - start_step)
-                    / max(elapsed, 1e-6),
+                    interval_steps / max(elapsed, 1e-6),
                 )
 
             should_validate = (
@@ -609,7 +1156,9 @@ def train(
                 amp_enabled=amp_enabled,
                 maximum_batches=max_validation_batches,
                 debug_output_path=(
-                    run_paths.root / "validation_debug.csv"
+                    run_paths.root / "validation" / (
+                        f"validation_{validation_index:03d}_step_{step:06d}_debug.csv"
+                    )
                     if bool(train_config.get("save_validation_debug", False))
                     else None
                 ),
@@ -644,7 +1193,7 @@ def train(
 
             current_freuid = validation_metrics["freuid"]
             is_new_best = (
-                current_freuid == current_freuid
+                math.isfinite(current_freuid)
                 and current_freuid < best_freuid
             )
             if is_new_best:
@@ -655,26 +1204,30 @@ def train(
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict(),
                 "best_freuid": best_freuid,
                 "config": config,
+                "type_to_id": config.get("data", {}).get("type_to_id"),
                 "metrics": step_record,
             }
             save_checkpoint(
                 checkpoint_state,
                 run_paths.checkpoints / "last.pt",
             )
+            step_checkpoint_path: Path | None = None
             if (
                 save_first_n_step_checkpoints > 0
                 and validation_index <= save_first_n_step_checkpoints
             ):
-                save_checkpoint(
-                    checkpoint_state,
-                    run_paths.checkpoints
-                    / "steps"
-                    / (
+                step_checkpoint_path = (
+                    run_paths.checkpoints / "steps" / (
                         f"validation_{validation_index:03d}"
                         f"_step_{step:06d}.pt"
-                    ),
+                    )
+                )
+                save_checkpoint(
+                    checkpoint_state,
+                    step_checkpoint_path,
                 )
             if is_new_best:
                 save_checkpoint(
@@ -685,10 +1238,22 @@ def train(
                     "Saved new best checkpoint with FREUID %.6f",
                     best_freuid,
                 )
+            if (
+                step_checkpoint_path is not None
+                and bool(train_config.get("auto_infer_validation_checkpoints", False))
+            ):
+                submission_path = infer_validation_checkpoint(
+                    config,
+                    step_checkpoint_path,
+                    validation_index,
+                    step,
+                )
+                logger.info("Wrote public submission for validation %s: %s", validation_index, submission_path)
 
             model.train()
             interval_loss = 0.0
             interval_samples = 0
+            interval_steps = 0
             interval_start = time.perf_counter()
 
         from .plot_metrics import plot_run_metrics
@@ -709,6 +1274,11 @@ def train(
             maximum_batches=max_train_batches,
             logger=logger,
             log_interval=log_interval,
+            negative_region_loss_weight=negative_region_loss_weight,
+            soft_threshold_config=soft_threshold_loss_config,
+            type_regularization_weight=type_regularization_weight,
+            label_smoothing=label_smoothing,
+            hard_pair_config=hard_pair_loss_config,
         )
         validation_metrics = validate(
             model=model,
@@ -758,7 +1328,7 @@ def train(
 
         current_freuid = validation_metrics["freuid"]
         is_new_best = (
-            current_freuid == current_freuid
+            math.isfinite(current_freuid)
             and current_freuid < best_freuid
         )
         if is_new_best:
@@ -769,6 +1339,7 @@ def train(
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
             "best_freuid": best_freuid,
             "config": config,
             "metrics": epoch_record,

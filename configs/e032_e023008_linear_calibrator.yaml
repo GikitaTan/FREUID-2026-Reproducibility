@@ -1,0 +1,54 @@
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  num_workers: 8
+  input_mode: highres_patch
+  augmentation: weak
+  highres:
+    canvas_width: 1536
+    canvas_height: 960
+    patch_rows: 2
+    patch_columns: 3
+
+model:
+  type: LinearCalibrator
+  input: frozen_e023_logits
+  features:
+    - r1_logit
+    - r2_logit
+    - r3_logit
+    - r4_logit
+    - r5_logit
+    - r6_logit
+    - portrait_group_logit
+    - text_group_logit
+    - final_logit
+
+train:
+  validation_fraction: 0.2
+  device: cuda
+
+calibrator:
+  type: LinearCalibrator
+  loss: BCEWithLogitsLoss
+  optimizer: AdamW
+  lr: 0.001
+  weight_decay: 0.0001
+  batch_size: 4096
+  epochs: 30
+  early_stop: 5
+  device: cuda
+
+inference:
+  batch_size: 10
+  extract_batch_size: 10
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+
+output:
+  root: outputs
+  experiment_name: e032_e023008_linear_calibrator

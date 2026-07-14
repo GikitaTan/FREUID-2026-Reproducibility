@@ -714,7 +714,7 @@
 - 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
 - log：`outputs/e022_e023_now_20260707_144240_retry.log`
 - local metric：
-- public LB 分数：0.00414
+- public LB 分数：0.00414(epoch4)
 - 结论：效果很好，采用
 
 ---
@@ -770,6 +770,227 @@
 
 ---
 
+## E027 - E023 negative-region auxiliary loss lambda 0.2
+
+- 实验编号：E027
+- 日期：2026-07-08
+- 状态：运行中，queue PID 55440，当前 train PID 55444
+- run：`outputs/runs/e027_e023_neg_region_aux_lam02_5ep_halfval_v1/`
+- config：`configs/e027_e023_neg_region_aux_lam02_5ep_halfval.yaml`
+- 模型：E023 portrait/text two-branch affine noisy-or fusion。
+- loss：
+  - `image_bce = BCE(image_logit, y)`
+  - 若 `y == 0`：`loss_neg_region = BCE(portrait_group_logit, 0) + BCE(text_group_logit, 0) + mean(BCE(each_patch_logit, 0))`
+  - 若 `y == 1`：`loss_neg_region = 0`
+  - `loss = image_bce + 0.2 * loss_neg_region`
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- 自动推理：训练完成后自动推理全部 step checkpoint。
+- log：`outputs/e027_e028_train_then_infer_20260708_182308.log`
+- local metric：
+- public LB 分数：
+- 结论：
+
+---
+
+## E028 - E023 negative-region auxiliary loss lambda 0.1
+
+- 实验编号：E028
+- 日期：2026-07-08
+- 状态：队列中，等待 E027 完成后自动启动
+- run：`outputs/runs/e028_e023_neg_region_aux_lam01_5ep_halfval_v1/`
+- config：`configs/e028_e023_neg_region_aux_lam01_5ep_halfval.yaml`
+- 模型：E023 portrait/text two-branch affine noisy-or fusion。
+- loss：
+  - `image_bce = BCE(image_logit, y)`
+  - 若 `y == 0`：`loss_neg_region = BCE(portrait_group_logit, 0) + BCE(text_group_logit, 0) + mean(BCE(each_patch_logit, 0))`
+  - 若 `y == 1`：`loss_neg_region = 0`
+  - `loss = image_bce + 0.1 * loss_neg_region`
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- 自动推理：训练完成后自动推理全部 step checkpoint。
+- log：`outputs/e027_e028_train_then_infer_20260708_182308.log`
+- local metric：
+- public LB 分数：
+- 结论：
+
+---
+
+## E029 - E023 negative-region auxiliary loss lambda 0.1 fixed reduction
+
+- 实验编号：E029
+- 日期：2026-07-09
+- 状态：训练完成；10 个 checkpoint 已完成 public 推理
+- run：`outputs/runs/e029_e023_neg_region_aux_lam01_fixed_5ep_halfval_v1/`
+- config：`configs/e029_e023_neg_region_aux_lam01_fixed_5ep_halfval.yaml`
+- 模型：E023 portrait/text two-branch affine noisy-or fusion。
+- 代码修正：
+  - E027/E028 的 `loss_neg_region` 原实现只对 `y == 0` 样本求均值，等价于在负样本占比约 1/2 时把 λ 放大约 2 倍。
+  - 本实验修正为：正样本 auxiliary loss 为 0，然后对整个 batch 求均值，与伪代码语义一致。
+- loss：
+  - `image_bce = BCE(image_logit, y)`
+  - 若 `y == 0`：`loss_neg_region = BCE(portrait_group_logit, 0) + BCE(text_group_logit, 0) + mean(BCE(each_patch_logit, 0))`
+  - 若 `y == 1`：`loss_neg_region = 0`
+  - `loss = image_bce + 0.1 * mean_batch(loss_neg_region)`
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- 自动推理：训练完成后自动推理全部 step checkpoint。
+- log：`outputs/e029_e030_e031_train_then_infer_20260709_041901_retry.log`
+- local metric（best validation 8，epoch 4.0）：
+  - validation loss：0.0003628
+  - AUC：0.99999996
+  - AuDET：0.000000043
+  - APCER@1%BPCER：0.000000
+  - FREUID：0.000000021
+  - BPCER：0.00024997
+- last metric（validation 10，epoch 5.0）：
+  - validation loss：0.0012524
+  - AUC：0.99999987
+  - AuDET：0.000000128
+  - APCER@1%BPCER：0.000000
+  - FREUID：0.000000064
+- predictions：`outputs/runs/e029_e023_neg_region_aux_lam01_fixed_5ep_halfval_v1/predictions/validation_001_step_002775_submission.csv` 到 `validation_010_step_027745_submission.csv`
+- public LB 分数：
+  - epoch4：0.01626
+  - epoch5：0.01238
+- 结论：效果不好，待分析
+
+---
+
+## E030 - E023 batch soft-threshold loss
+
+- 实验编号：E030
+- 日期：2026-07-09
+- 状态：训练完成；10 个 checkpoint 已完成 public 推理
+- run：`outputs/runs/e030_e023_soft_threshold_5ep_halfval_v1/`
+- config：`configs/e030_e023_soft_threshold_5ep_halfval.yaml`
+- 模型：E023 portrait/text two-branch affine noisy-or fusion。
+- loss：
+  - `loss_bce = BCE(image_logits, y)`
+  - batch 内取 `logits_genuine = image_logits[y == 0]`，`logits_fake = image_logits[y == 1]`
+  - `t = quantile(logits_genuine.detach(), 0.99)`
+  - `loss_genuine_tail = topk_mean(softplus(logits_genuine - t), k_ratio=0.05)`
+  - `loss_fake_margin = softplus(t + 0.5 - logits_fake).mean()`
+  - `loss = loss_bce + 0.05 * loss_genuine_tail + 0.1 * loss_fake_margin`
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- 自动推理：训练完成后自动推理全部 step checkpoint。
+- log：`outputs/e029_e030_e031_train_then_infer_20260709_041901_retry.log`
+- local metric（best validation 2，epoch 1.0）：
+  - validation loss：0.0028076
+  - AUC：0.99999987
+  - AuDET：0.000000128
+  - APCER@1%BPCER：0.000000
+  - FREUID：0.000000064
+  - BPCER：0.00024997
+- last metric（validation 10，epoch 5.0）：
+  - validation loss：0.0032150
+  - AUC：0.99974446
+  - AuDET：0.00025554
+  - APCER@1%BPCER：0.000511
+  - FREUID：0.000383
+- predictions：`outputs/runs/e030_e023_soft_threshold_5ep_halfval_v1/predictions/validation_001_step_002775_submission.csv` 到 `validation_010_step_027745_submission.csv`
+- public LB 分数：
+  - epoch4：0.02856
+  - epoch5：0.02799
+- 结论：效果不好，待分析
+
+---
+
+## E031 - E023 weak augmentation + p0.25 single degradation
+
+- 实验编号：E031
+- 日期：2026-07-09
+- 状态：训练完成；10 个 checkpoint 已完成 public 推理
+- run：`outputs/runs/e031_e023_weak_degrade_p25_5ep_halfval_v1/`
+- config：`configs/e031_e023_weak_degrade_p25_5ep_halfval.yaml`
+- 模型：E023 portrait/text two-branch affine noisy-or fusion。
+- augmentation：
+  - 沿用 E023 的 `weak` color jitter。
+  - 额外以 `p=0.25` 随机选择一种退化：
+    - JPEG quality 70-100
+    - downscale 0.7-0.95 后再 upscale
+    - Gaussian blur sigma 0.2-0.5
+    - gamma 0.9-1.1
+  - 不使用裁剪、旋转、透视等几何增强。
+- 训练计划：5 epochs，`max_steps=27745`；每约 0.5 epoch 验证一次，`validation_interval_steps=2775`；保存前 10 个验证点 checkpoint。
+- 自动推理：训练完成后自动推理全部 step checkpoint。
+- log：`outputs/e029_e030_e031_train_then_infer_20260709_041901_retry.log`
+- local metric（best validation 7，epoch 3.5）：
+  - validation loss：0.0009957
+  - AUC：0.99999979
+  - AuDET：0.000000213
+  - APCER@1%BPCER：0.000000
+  - FREUID：0.000000106
+  - BPCER：0.00112486
+- last metric（validation 10，epoch 5.0）：
+  - validation loss：0.0012826
+  - AUC：0.99999962
+  - AuDET：0.000000383
+  - APCER@1%BPCER：0.000000
+  - FREUID：0.000000192
+- predictions：`outputs/runs/e031_e023_weak_degrade_p25_5ep_halfval_v1/predictions/validation_001_step_002775_submission.csv` 到 `validation_010_step_027745_submission.csv`
+- public LB 分数：
+  - epoch4：0.02981
+  - epoch5：0.02970
+- 结论：效果不好，待分析
+
+---
+
+## E032 - E023 validation_008 frozen-logit LinearCalibrator
+
+- 实验编号：E032
+- 日期：2026-07-09
+- 状态：完成；已生成 submission
+- run：`outputs/runs/e032_e023008_linear_calibrator_v1/`
+- config：`configs/e032_e023008_linear_calibrator.yaml`
+- frozen checkpoint：`outputs/runs/e023_e011_two_branch_affine_noisyor_5ep_halfval_v1/checkpoints/steps/validation_008_step_022200.pt`
+- 输入特征：冻结 E023 对 train/val/public 的 9 个 logit：
+  - `r1_logit` 到 `r6_logit`
+  - `portrait_group_logit`
+  - `text_group_logit`
+  - `final_logit`
+- logit 表：`outputs/runs/e032_e023008_linear_calibrator_v1/logits/e023008_train_val_public_logits.csv`
+  - train：55,481
+  - val：13,871
+  - public：7,821
+- calibrator：单层 LinearCalibrator；输入先用 train split 的 mean/std 标准化。
+- 初始化：校准器初始化为复现原 E023 `final_logit` 的恒等映射，再用 BCE 微调；避免随机初始化破坏已有近完美排序。
+- loss：`BCEWithLogitsLoss`
+- optimizer：`AdamW`
+- learning rate：`1e-3`
+- weight decay：`1e-4`
+- batch size：`4096`
+- epochs：10
+- submission：`outputs/runs/e032_e023008_linear_calibrator_v1/predictions/submission.csv`
+- debug：
+  - `outputs/runs/e032_e023008_linear_calibrator_v1/predictions/public_calibrated_debug.csv`
+  - `outputs/runs/e032_e023008_linear_calibrator_v1/predictions/calibrated_logits_debug.csv`
+- public LB 分数：
+  - epoch10：0.00415
+- 结论：效果变差，待分析
+---
+
+## 2026-07-10 - 全项目代码审查（非模型实验）
+
+- 范围：`src/`、`scripts/`、全部 YAML 配置及当前未提交的 E027-E032 代码。
+- 主要逻辑修复：
+  - AuDET 兼容 NumPy 1.x/2.x。
+  - 高分辨率 timm NHWC feature map 布局判断。
+  - AMP GradScaler checkpoint 恢复与扩展训练的 cosine `T_max`。
+  - EdgeDoc 已有 Noiseprint++ 复用。
+  - TruFor infer 阶段避免加载完整主模型。
+  - LinearCalibrator CPU best-state 深拷贝及输入/输出完整性检查。
+  - highres MIL checkpoint 的 validation audit 支持。
+  - FREUID 零值绘图下限。
+- 简化：统一 timm model builder、local-head aggregation、dual-backbone noisy-or、
+  YAML/seed 公共工具调用，移除已无用途的重复实现。
+- 验证：
+  - `python -m unittest discover -s tests -v`：11/11 通过。
+  - `ruff check src tests scripts/*.py`：通过。
+  - `python -m compileall -q src scripts tests`：通过。
+  - baseline 真实数据 smoke test：train/validation batch 均正常。
+  - E023 validation_008 checkpoint：strict load，missing/unexpected keys 均为空。
+- 未运行新的长时训练或 public LB 提交，因此无新增模型指标。
+
+---
+
 ## 实验模板
 
 ```markdown
@@ -800,3 +1021,415 @@
 - 结论：
 - 下一步：
 ```
+
+
+---
+
+## E034 - E023 document type-conditioned branch calibration
+
+- 日期：2026-07-10
+- 状态：训练、10 个 validation checkpoint public 推理和汇总已完成。
+- run：`outputs/runs/e034_e023_type_conditioned_affine_5ep_halfval_v1/`
+- config：`configs/e034_e023_type_conditioned_affine_5ep_halfval.yaml`
+- 初始化：严格加载 E023 `validation_008_step_022200.pt`；仅四个 type affine 参数为允许的 missing keys，零初始化时与 E023 输出逐元素一致。
+- 结构：保留 E023 的 shared ConvNeXt-Tiny、六 patch、portrait/text heads、group affine 和 noisy-or；只在两个 E023 group logits 后、最终 noisy-or 前增加 type-conditioned residual affine。
+- 类型映射：`BENIN/DL=0`、`EGYPT/DL=1`、`GUINEA/DL=2`、`MAURITIUS/ID=3`、`MOZAMBIQUE/DL=4`、`__GLOBAL_DEFAULT__=5`。public 无类型元数据，因此统一使用第 5 个 identity default。
+- loss：`BCEWithLogitsLoss + 1e-3 * (mean(log_scale^2) + mean(bias^2))`；无其他 auxiliary loss。
+- 优化：前 2,775 step 仅训练 type affine；之后 backbone `1e-5`、E023 原有参数 `5e-5`、type affine `3e-4`，AdamW + E023 cosine。
+- 实现：`src/model.py`、`src/dataset.py`、`src/train.py`、`src/infer.py`、`src/train_e034_type_conditioned.py`、`src/finalize_e034_type_conditioned.py`。
+- 产物：`predictions/checkpoint_summary.csv`、`predictions/type_affine_by_checkpoint.csv`、`validation/*_debug.csv`、`validation/*_type_stats.csv` 及 10 个 `validation_*_submission.csv`。
+
+验证指标与 public LB 待填写表：
+
+| val | step | epoch | train loss | val loss | AUC | AuDET | APCER@1%BPCER | FREUID | BPCER | public LB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 2775 | 0.50 | 0.00019229345 | 0.00093487464 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 ||
+| 2 | 5550 | 1.00 | 0.00029920752 | 0.0014946094 | 0.99999996 | 4.2584115e-08 | 0 | 2.1292058e-08 | 0.00012498438 | 待填写 |
+| 3 | 8325 | 1.50 | 0.00025941112 | 0.0018811844 | 0.99999996 | 4.2584115e-08 | 0 | 2.1292058e-08 | 0.00012498438 | 待填写 |
+| 4 | 11100 | 2.00 | 0.0008093907 | 0.0022357865 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 | 待填写 |
+| 5 | 13875 | 2.50 | 0.00041779054 | 0.0022547925 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 | 待填写 |
+| 6 | 16650 | 3.00 | 0.00061728608 | 0.0022527792 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 | 待填写 |
+| 7 | 19425 | 3.50 | 0.00030946259 | 0.0022959807 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 | 待填写 |
+| 8 | 22200 | 4.00 | 0.00062925589 | 0.0022918349 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 | 待填写 |
+| 9 | 24975 | 4.50 | 0.00027724631 | 0.0023082003 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 | 待填写 |
+| 10 | 27745 | 5.00 | 0.00065159578 | 0.0023071695 | 0.99999994 | 6.3876172e-08 | 0 | 3.1938087e-08 | 0.00012498438 | 待填写 |
+
+最后 checkpoint 的 type affine：
+
+| type | id | portrait scale | portrait bias | text scale | text bias |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BENIN/DL | 0 | 1 | 1.4979881e-41 | 1 | -1.4940644e-41 |
+| EGYPT/DL | 1 | 1.0000001 | 1.9829304e-08 | 1 | 6.6260728e-15 |
+| GUINEA/DL | 2 | 1.0000014 | 1.7151837e-08 | 1 | 1.4630925e-15 |
+| MAURITIUS/ID | 3 | 1.0000037 | -4.8303485e-07 | 1.0000051 | -1.0132011e-06 |
+| MOZAMBIQUE/DL | 4 | 1 | -1.4885994e-41 | 1 | 1.482854e-41 |
+| __GLOBAL_DEFAULT__ | 5 | 1 | 0 | 1 | 0 |
+- public LB 分数：0.00362
+- 结论：效果好，采用
+最后 checkpoint 相对 E023 validation_008 public 输出差异：mean abs logit `32.133334`，max abs logit `146.01997`，mean abs probability `0.003970195`，max abs probability `0.99574266`。
+
+---
+
+## E035 - E034 two portrait patches + six overlapping text strips
+
+- 实验编号：E035
+- 日期：2026-07-11
+- 状态：训练完成；10 个 validation checkpoint 已完成 public 推理。
+- run：`outputs/runs/e035_e034_portrait_text6strip_gap_5ep_halfval_v1/`
+- config：`configs/e035_e034_portrait_text6strip_gap_5ep_halfval.yaml`
+- 初始化：加载 E034 `best.pt`；backbone、`common_head`、portrait head、group fusion 和 type affine 严格复用。仅废弃 E034 的 `text_head.*`，这是 text head 由 feature stripe 改为 GAP→Linear 的预期架构差异。
+- 输入结构：
+  - portrait：保留 E034 左列两张 patch，`512x480`。
+  - text：canvas 右侧 `x=512:1536`；沿高度裁 6 条原始 `1024x240` strip，起点为 `0,144,288,432,576,720`，相邻重叠 `96px`。
+  - text strip resize：`768x192`；每条独立通过同一个 ConvNeXt-Tiny shared backbone。
+- 模型：portrait 沿用 E034 的 `common GAP + portrait GAP`；text 只使用 shared `common_head` 的 GAP→Linear，不使用 feature stripe；6 个 text logits noisy-or 成 text group logit。E034 的 group affine、type-conditioned affine 和最终 stable noisy-or 均不变。
+- 类型映射与 public 默认类型：沿用 E034，`__GLOBAL_DEFAULT__=5` 且保持 identity。
+- loss：`BCEWithLogitsLoss + 1e-3 * type_reg`；无其他 auxiliary loss。
+- 优化：前 2,775 step 仅训练 type affine；之后 backbone `1e-5`、既有参数 `5e-5`、type affine `3e-4`，AdamW + cosine。
+- 训练：5 epochs，`max_steps=27745`，每 2,775 step（约 0.5 epoch）完整验证；batch size 10；`weak` color augmentation；固定 seed 42 和 E034 相同 stratified validation split。
+- checkpoint：`checkpoints/steps/validation_001_step_002775.pt` 至 `validation_010_step_027745.pt`。
+- submission：`predictions/validation_001_step_002775_submission.csv` 至 `predictions/validation_010_step_027745_submission.csv`。
+- 最后验证点（step 27745 / epoch 5）：
+  - train loss：`0.000003`
+  - validation loss：`0.001451`
+  - AUC：`0.999996`
+  - AuDET：`0.000004`
+  - APCER@1%BPCER：`0.000170`
+  - FREUID：`0.000087`
+  - BPCER：`0.000125`
+- public LB 分数：0.03601
+- 结论：效果不好，排除条带方法
+
+---
+
+## E036 - E034 raw-logit rank scoring and public type recovery
+
+- 实验编号：E036
+- 日期：2026-07-11
+- 状态：完成；两种 inference-only 单 checkpoint 候选均已生成。
+- 起点：E034 `last.pt`（已知 probability submission public LB 0.00362）。
+- 关键审计：E034 last 的 7,821 张 public probability 仅 329 个唯一值；
+  raw logits 有 4,085 个唯一值。大量 `sigmoid(logit)` 精确饱和到 1，可能在
+  排序型 AuDET/APCER 上产生不必要 ties。
+- rank 候选：只将同一 E034 last checkpoint 的 raw logits 转为 `[0,1]`
+  average rank；不改模型次序，不使用 TTA/ensemble/fold。
+- rank submission：
+  `outputs/runs/e034_e023_type_conditioned_affine_5ep_halfval_v1/predictions/e036b_e034_last_rank_submission.csv`
+- type recovery：用五类证件各 200 张训练图的 `16x10` RGB 版式特征训练
+  multinomial logistic regression；20% 分层留出准确率 100%。public 预测类型
+  分布为 BENIN 1713、EGYPT 996、GUINEA 1652、MAURITIUS 1727、MOZAMBIQUE
+  1733，平均置信度 0.9508。
+- type-aware 候选：E034 validation 1 checkpoint 使用上述 public type 元数据，
+  真正启用其 type affine；相对同 checkpoint default-type 输出 Spearman
+  0.998280，probability MAE `3.88e-5`。
+- type-aware submission：
+  `outputs/runs/e034_e023_type_conditioned_affine_5ep_halfval_v1/predictions/e036_type_aware_validation_001_submission.csv`
+- public LB 分数：E034 last raw-logit rank `0.00383`；type-aware validation 1 未提交。
+- 结论：优先提交 E034 last rank，先验证当前最佳模型是否受 sigmoid ties 限制；
+  type-aware 变化较小，优先级低于后续 E038。
+
+---
+
+## E037 - E034 full-data fusion-head continuation
+
+- 实验编号：E037
+- 日期：2026-07-11
+- 状态：完成 1 epoch；half/full checkpoint、probability/rank submission 均已生成。
+- run：`outputs/runs/e037_e034_full_data_heads_1ep_v2/`
+- config：`configs/e037_e034_full_data_heads_1ep.yaml`
+- 初始化：E034 `last.pt`。
+- 数据：保留原 20% validation 仅作数值诊断，同时把全部 69,352 张标注图加入
+  optimizer；不按重叠 validation 选模。
+- 训练参数：冻结 ConvNeXt backbone，仅训练 2,335 个 existing/type fusion 参数；
+  batch size 30，1 epoch 2,312 step，cosine LR `1e-5 -> 0`。
+- half（step 1156）：train loss 0.0012770，diagnostic val loss 0.0022702。
+- full（step 2312）：train loss 0.0006447，diagnostic val loss 0.0022685。
+- full 相对 E034 last public raw logits：Spearman 0.999946，logit MAE 0.2029，
+  max diff 1.1352；unique raw logits 4,554。
+- full probability：
+  `outputs/runs/e037_e034_full_data_heads_1ep_v2/predictions/validation_002_step_002312_submission.csv`
+- full rank：
+  `outputs/runs/e037_e034_full_data_heads_1ep_v2/predictions/validation_002_step_002312_rank_submission.csv`
+- public LB 分数：未提交。
+- 结论：全数据只调融合头产生了非常克制的重排；half/full Spearman
+  0.99999985，因此只需保留 full 候选，优先级低于 E038。
+
+---
+
+## E038 - E034 full-data low-LR backbone continuation
+
+- 实验编号：E038
+- 日期：2026-07-11
+- 状态：完成 half epoch 后主动暂停；checkpoint 可恢复到 full epoch。
+- run：`outputs/runs/e038_e034_full_data_low_lr_1ep_v1/`
+- config：`configs/e038_e034_full_data_low_lr_1ep.yaml`
+- 初始化/数据：与 E037 相同，E034 last + 全部 69,352 张标注图；重叠
+  validation 仅作数值健康检查。
+- 优化：batch size 10；backbone LR `2e-6`，existing/type heads LR `1e-5`，
+  cosine 目标总长 6,936 step。
+- half（step 3468）：train loss 0.0012621，diagnostic val loss 0.0016450；
+  val loss 低于 E034 last 约 0.002307 和 E037 full 0.002268，排名指标未退化。
+- 相对 E034 last public raw logits：Spearman 0.999430，logit MAE 0.9713，
+  max diff 6.5847，unique raw logits 4,423；变化明显大于 E037。
+- probability：
+  `outputs/runs/e038_e034_full_data_low_lr_1ep_v1/predictions/validation_001_step_003468_submission.csv`
+- rank：
+  `outputs/runs/e038_e034_full_data_low_lr_1ep_v1/predictions/validation_001_step_003468_rank_submission.csv`
+- public LB 分数：half probability `0.00392`；full probability `0.00426`；
+  half raw-logit rank `0.00383`。
+- 结论：当前最有信息量的新训练候选。若 E034 rank 优于原 0.00362，则优先提交
+  E038 rank；否则先提交 E038 probability。根据 public 结果再决定是否恢复到 full。
+
+### E038 public 反馈更新
+
+- E038 half/full probability 均差于 E034 0.00362，且训练越久越差；普通 BCE
+  续训虽然显著降低重叠诊断 loss，却在 public 上持续过拟合现有五类模板。
+- E038 type-aware 与 global-default public Spearman 0.99999996，类型 affine 的
+  实际影响可忽略，不需要分别提交。
+- 结论更新：排除普通全数据 BCE 续训，不再恢复或延长 E038。
+
+---
+
+## E039 - E034 full-data light label smoothing
+
+- 日期：2026-07-12
+- 状态：完成，排除。
+- run：`outputs/runs/e039_e034_full_data_label_smooth_halfep_v1/`
+- config：`configs/e039_e034_full_data_label_smooth_halfep.yaml`
+- 设置：E034 last 初始化；label smoothing 0.002；backbone `1e-6`、heads
+  `5e-6`；全数据 half epoch。
+- 结果：train loss 0.019539；diagnostic val loss 0.004373、AUC 0.999864、
+  APCER 0.000341、FREUID 0.000239。
+- 相对 E034 public logits Spearman 0.949847，变化过大。
+- public LB：未提交。
+- 结论：即使极轻 smoothing 也会全局压缩当前高度分离的 logits 并破坏排序，排除。
+
+---
+
+## E040 - E034 full-data hard-pair ranking half epoch
+
+- 日期：2026-07-12
+- 状态：完成；当前最佳 public 单模型。
+- run：`outputs/runs/e040_e034_full_data_hard_pair_halfep_v1/`
+- config：`configs/e040_e034_full_data_hard_pair_halfep.yaml`
+- loss：原 BCE + batch 内最难 50% 正负对的平滑 pairwise loss；weight 0.01、
+  margin 1、temperature 2。
+- 结果：train loss 0.001269；diagnostic val loss 0.002304、FREUID
+  `3.19e-8`；相对 E034 public Spearman 0.999892。
+- submission：
+  `outputs/runs/e040_e034_full_data_hard_pair_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00361`，略优于 E034 `0.00362`。
+- 结论：唯一得到正向 public 反馈的新训练目标，后续 OOD 实验均从 E040 初始化。
+
+---
+
+## E041 - E034 sigmoid temperature saturation audit
+
+- 日期：2026-07-12
+- 状态：完成，停止温度搜索。
+- T=0.90 public LB：`0.00362`，与原 T=1.0 相同。
+- T=0.75 public LB：`0.00392`，明显变差。
+- T=0.50：未提交；根据趋势无需提交。
+- 结论：原 FP32 sigmoid 饱和强度已经接近 public 最优，更强高分 ties 会损失排序。
+
+---
+
+## E042 - E038 full ultra-low-LR new-seed continuation
+
+- 日期：2026-07-12
+- 状态：完成，排除。
+- run：`outputs/runs/e042_e038_full_ultralow_seed2026_halfep_v1/`
+- 设置：从 E038 full 初始化；seed 2026；backbone `5e-7`、heads `2e-6`；
+  全数据 half epoch。
+- 结果：train loss 0.000902；重叠 diagnostic val loss `5.50e-7`；相对
+  E034 public Spearman 0.999206、probability MAE 0.000877。
+- public LB：未提交。
+- 结论：与已经退化的 E038 continuation 属于同类变化；诊断完美反而进一步说明
+  记忆现有数据，排除。
+
+---
+
+## E043 - E040 stronger hard-pair new-seed continuation
+
+- 日期：2026-07-12
+- 状态：完成，public 已回传。
+- run：`outputs/runs/e043_e040_hard_pair_stronger_seed2027_halfep_v1/`
+- config：`configs/e043_e040_hard_pair_stronger_seed2027_halfep.yaml`
+- 设置：E040 初始化；seed 2027；hard ratio 0.75、weight 0.02；backbone
+  `5e-7`、heads `2e-6`；half epoch。
+- 结果：train loss 0.001297；diagnostic val loss `5.50e-7`、FREUID 0；
+  相对 E040 public Spearman 0.999968、probability MAE `5.03e-5`。
+- submission：
+  `outputs/runs/e043_e040_hard_pair_stronger_seed2027_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00366`。
+- 结论：比 E040 `0.00361` 略差；hard-pair 强度已经越过最佳点，停止增加
+  pairwise 权重。
+
+---
+
+## E044c - E040 2% patch evidence dropout
+
+- 日期：2026-07-12
+- 状态：完成，public 已回传；p=0.15 和 p=0.05 的早期 run 因过强已中止，
+  不可提交。
+- run：`outputs/runs/e044c_e040_patch_dropout_p02_seed2028_halfep_v1/`
+- config：`configs/e044c_e040_patch_dropout_p02_seed2028_halfep.yaml`
+- 设置：训练时独立屏蔽 2% region logits，并保证 portrait/text 每组至少保留一处
+  证据；推理/验证自动关闭；保留 E040 hard-pair loss。
+- 结果：dropout train loss 0.095586；关闭 dropout 后 diagnostic val loss
+  0.000939、FREUID 0；相对 E040 public Spearman 0.997754。
+- submission：
+  `outputs/runs/e044c_e040_patch_dropout_p02_seed2028_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00305`，显著优于 E040 `0.00361`，当前最佳。
+- 结论：变化较大但未损害现有边界，并显著改善 public；成为新的主方向，继续做
+  dropout 强度和随机种子稳定性扫描。
+
+---
+
+## E045 - E040 weak layout jitter
+
+- 日期：2026-07-12
+- 状态：完成，public 已回传。
+- run：`outputs/runs/e045_e040_weak_layout_seed2029_halfep_v1/`
+- config：`configs/e045_e040_weak_layout_seed2029_halfep.yaml`
+- augmentation：weak color jitter + 80% 概率的 ±3% translation、0.97–1.03
+  scale、±1° rotation；无透视、裁剪或强颜色变化。
+- 结果：train loss 0.000834；diagnostic val loss `5.50e-7`、FREUID 0；
+  相对 E040 public Spearman 0.999485、probability MAE 0.001045。
+- submission：
+  `outputs/runs/e045_e040_weak_layout_seed2029_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00432`。
+- 结论：比 E040/E044c 明显变差；这种全图几何扰动破坏了有效证据，排除。
+
+---
+
+## E046 - E040 1% patch evidence dropout
+
+- 日期：2026-07-13
+- 状态：完成，public 已回传。
+- run：`outputs/runs/e046_e040_patch_dropout_p01_seed2028_halfep_v1/`
+- config：`configs/e046_e040_patch_dropout_p01_seed2028_halfep.yaml`
+- 设置：除 `region_dropout_p=0.01` 外与 E044c 对齐，同为 seed 2028、E040
+  初始化、全数据 half epoch。
+- 结果：train loss `0.037942`；diagnostic val loss `0.001134`；相对 E040
+  public Spearman `0.999343`、probability MAE `0.001517`。
+- 机制：相对 E040 的 logit 增量与 E044c 高度同向，但中位幅度约为 2% 的
+  `1/2.14`；属于 private 风险更低的保守剂量。
+- submission：
+  `outputs/runs/e046_e040_patch_dropout_p01_seed2028_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00328`。
+- 结论：优于 E040 `0.00361`，但明显弱于 2%；dropout 收益存在剂量关系，
+  1% 正则不足。
+
+---
+
+## E047 - E040 2% patch evidence dropout new seed
+
+- 日期：2026-07-13
+- 状态：完成，public 已回传。
+- run：`outputs/runs/e047_e040_patch_dropout_p02_seed2030_halfep_v1/`
+- config：`configs/e047_e040_patch_dropout_p02_seed2030_halfep.yaml`
+- 设置：E044c 的严格新随机种子复现，seed 2030；其余训练参数不变。
+- 结果：train loss `0.078821`；diagnostic val loss `0.000811`；相对 E040
+  public Spearman `0.998725`。
+- 跨种子审计：与 E044c public Spearman `0.998974`、probability MAE
+  `0.000431`；两次相对 E040 的 logit 改变方向 `99.81%` 一致。类型内
+  Spearman 均不低于 `0.9980`，机制可复现，尾部仍保留可测的 seed 方差。
+- submission：
+  `outputs/runs/e047_e040_patch_dropout_p02_seed2030_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00300`。
+- 结论：跨 seed 复现并略优于 E044c `0.00305`；2% region dropout 是稳定
+  主方向，不再浪费提交次数做随机种子复现。
+
+---
+
+## E048 - E040 3% patch evidence dropout
+
+- 日期：2026-07-13
+- 状态：完成，public 已回传。
+- run：`outputs/runs/e048_e040_patch_dropout_p03_seed2028_halfep_v1/`
+- config：`configs/e048_e040_patch_dropout_p03_seed2028_halfep.yaml`
+- 设置：seed 2028、E040 初始化，仅把 `region_dropout_p` 提到 `0.03`。
+- 结果：train loss `0.121309`；diagnostic val loss `0.000967`；相对 E040
+  public Spearman `0.997797`、probability MAE `0.003344`。
+- 与 E044c：public Spearman `0.999914`、probability MAE `0.000194`；相对
+  E040 的增量 Pearson `0.994843`、方向 `99.987%` 一致。它是 2% 的略强
+  剂量，没有进入已中止 5% run 的新失真模式。
+- submission：
+  `outputs/runs/e048_e040_patch_dropout_p03_seed2028_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00305`。
+- 结论：与 E044c 2% 完全相同，没有额外收益；region dropout 最优区间已定位
+  在 2% 附近，停止继续扫该强度。
+
+---
+
+## E049 - E044c 1% dropout ultra-low-LR continuation
+
+- 日期：2026-07-13
+- 状态：完成，public 已回传。
+- run：`outputs/runs/e049_e044c_patch_dropout_p01_seed2031_ultralow_halfep_v1/`
+- config：`configs/e049_e044c_patch_dropout_p01_seed2031_ultralow_halfep.yaml`
+- 设置：从 E044c 再续 half epoch，seed 2031、region dropout 1%；backbone
+  `5e-7`、heads `2e-6`。
+- 结果：train loss `0.038352`；diagnostic val loss `0.001624`；相对 E044c
+  public Spearman `0.999706`、probability MAE `0.000457`，median/p90/p99
+  rank shift 为 `7/53.5/157`。
+- 审计：第二阶段增量与第一阶段 E040→E044c 增量 Pearson `0.9340`，且
+  `97.15%` 同方向，主要是继续放大已有五类模板的证据。
+- submission：
+  `outputs/runs/e049_e044c_patch_dropout_p01_seed2031_ultralow_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00339`。
+- 结论：再次确认第二阶段 continuation 伤 public；彻底停止该方向。
+
+---
+
+## E050 - shared/specialized head residual dropout
+
+- 日期：2026-07-13
+- 状态：完成，public 已回传；当前最佳。
+- run：`outputs/runs/e050_e040_patch_dropout_p02_head_residual_p05_seed2032_halfep_v1/`
+- config：`configs/e050_e040_patch_dropout_p02_head_residual_p05_seed2032_halfep.yaml`
+- 实现：新增默认关闭的 `head_residual_dropout_p`。训练时以 5% 独立概率只
+  关闭 portrait/text 专用 head，并回退到同位置 shared common head；region
+  dropout 仍为 2%。验证/推理完全关闭，不新增参数，旧 checkpoint 严格兼容。
+- 假设：迫使所有坐标共享的 common head 学到伪造证据，降低 private 新证件中
+  portrait/text 位置改变时对现有专用 head 的依赖。
+- 结果：train loss `0.081751`；相对 E040 public Spearman `0.996972`、
+  probability MAE `0.003505`；median/p90/p99 rank shift `32.5/267/570.6`。
+  与 E044c 的总增量 Pearson 仅 `0.7047`；扣除普通 2% dropout 增量后，残差
+  有 `38.8%` 样本反向，说明产生了不同于单纯 region dropout 的探索性信号。
+- submission：
+  `outputs/runs/e050_e040_patch_dropout_p02_head_residual_p05_seed2032_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00286`，优于 E047 `0.00300` 和 E044c `0.00305`。
+- 结论：共享头泛化正则同时改善 public 与 private 假设，成为新主方向；下一轮
+  扫描正则强度、拆分 portrait/text 分支，并与低比例 local splice 组合。
+
+---
+
+## E051/E051b - same-type bona-fide local splice
+
+- 日期：2026-07-13
+- 实现：新增默认关闭的 `same_type_bona_fide_splice`。只在训练原始 PIL 阶段，
+  对 bona-fide 用同证件类型另一 bona-fide 的同坐标矩形替换 10%–25% 面积，
+  成功后标为 attack；验证/推理不启用，donor 不会跨出当前训练 frame。
+- 假设：低比例制造随机位置的照片/文字局部篡改，针对 private 新伪造方式，
+  同类型 donor 避免模型只学“不同证件模板拼接”的捷径。
+- E051：`probability=0.03`，前 200/400/600 step loss 为
+  `0.2691/0.2630/0.2804`，合成样本初始巨大 BCE 主导梯度，安全中止，不生成
+  submission。
+- E051b run：
+  `outputs/runs/e051b_e040_patch_dropout_p02_local_splice_p005_seed2033_halfep_v1/`
+- E051b config：
+  `configs/e051b_e040_patch_dropout_p02_local_splice_p005_seed2033_halfep.yaml`
+- E051b 设置：把 bona-fide splice 概率降到 `0.005`；half epoch 期望约 100 个
+  合成样本；保留 E040 初始化与 2% region dropout。
+- E051b 结果：train loss 从早期约 `0.143` 平滑降到最终 `0.105104`；相对
+  E040 public Spearman `0.996531`、probability MAE `0.002840`；相对 E044c
+  Spearman `0.999282`，但 p99 rank shift 扩到 `699`，且 public probability
+  唯一值 `308`；扣除普通 2% dropout 后有 `30.1%` 样本残差反向，不是简单
+  增加 sigmoid 饱和。
+- submission：
+  `outputs/runs/e051b_e040_patch_dropout_p02_local_splice_p005_seed2033_halfep_v1/predictions/validation_001_step_003468_submission.csv`
+- public LB：`0.00305`。
+- 结论：没有改善 2% dropout 的 public，但也未造成代价；保留其 private 新
+  伪造方式价值，并测试与 E050 共享头正则的单模型组合。

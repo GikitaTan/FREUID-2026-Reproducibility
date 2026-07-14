@@ -41,6 +41,27 @@
 
 ## 后续实验
 
+- [x] 根据 public 反馈停止普通 BCE 全数据续训与更强 sigmoid 饱和搜索
+- [x] 完成低权重与 stronger hard-pair ranking 实验
+- [x] 完成安全强度 2% patch evidence dropout OOD 实验
+- [x] 完成 weak-layout 新证件版式 OOD 实验
+- [x] 提交 E043、E045、E044c 并记录 public LB
+- [x] 完成 patch dropout 1%/2%新 seed/3% 强度扫描
+- [x] 从 E044c 做 1% dropout 超低 LR 新 seed 收尾
+- [x] 完成 shared/specialized head residual dropout 新证件布局实验
+- [x] 实现同类型 bona-fide local splice；中止过强 3%，完成 0.5% 版本
+- [x] 按信息量顺序提交 E047、E046、E050、E051b、E048，记录 public LB
+- [x] 提交 E049 continuation 诊断并确认退化
+- [ ] 扫描 head residual dropout 2.5%/10% 强度
+- [ ] 拆分 portrait-only 与 text-only head residual dropout
+- [ ] 测试 E050 + 0.5% same-type local splice 单模型组合
+
+- [x] 审计 sigmoid 饱和 ties，并生成 E034 raw-logit rank submission
+- [x] 推断 public 证件类型并支持 type-conditioned inference metadata
+- [x] E034 使用全部标注数据只续训融合头 1 epoch
+- [x] E034 使用全部标注数据低 LR 微调 backbone 至 half epoch
+- [ ] 根据 E034 rank / E038 public LB 决定是否恢复 E038 到 full epoch
+
 - [x] 定位训练吞吐瓶颈并验证 4 persistent workers 配置
 - [ ] 根据实验需求将完整验证间隔调整为 200–500 steps
 - [ ] 评估预生成 224px 图像或 uint8 cache，减少重复 JPEG 解码
@@ -53,6 +74,8 @@
 
 ## 维护约定
 
+- [x] 增加核心数值、调度恢复、变换校验和 EdgeDoc 缓存复用回归测试
+- [x] 完成全项目静态检查、真实 DataLoader smoke test 和历史 checkpoint 兼容验证
 - [x] 每个训练 run 自动生成全部指标曲线和 dashboard
 - [x] 五折汇总自动生成跨折对比图
 - [x] 每次修改后更新 `PROGRESS.md`

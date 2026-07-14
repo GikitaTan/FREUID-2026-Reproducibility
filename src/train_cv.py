@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import gc
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -51,9 +52,14 @@ def read_best_metrics(run_directory: Path) -> dict[str, Any]:
         .splitlines()
         if line.strip()
     ]
-    if not records:
-        raise RuntimeError(f"No metrics found in {run_directory}")
-    return min(records, key=lambda record: record["validation_freuid"])
+    valid_records = [
+        record
+        for record in records
+        if math.isfinite(float(record.get("validation_freuid", float("nan"))))
+    ]
+    if not valid_records:
+        raise RuntimeError(f"No finite validation metrics found in {run_directory}")
+    return min(valid_records, key=lambda record: record["validation_freuid"])
 
 
 def completed_progress(run_directory: Path) -> tuple[int, int]:

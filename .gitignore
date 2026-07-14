@@ -14,10 +14,18 @@ outputs/shared/*.json
 outputs/shared/validation_audits/
 outputs/shared/validation_audits*/
 
+# Keep the small, derived public document-type sidecar required by E050.
+!outputs/
+outputs/*
+!outputs/shared/
+outputs/shared/*
+!outputs/shared/public_document_types.csv
+
 # External papers, source bundles, model weights, and generated arrays.
 EdgeDoc/
 Trufor/
 *.pdf
+!report/freuid_technical_report.pdf
 *.zip
 *.pth
 *.pth.tar
@@ -31,6 +39,15 @@ __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
 .uv-cache/
+
+# LaTeX build products and local scratch files.
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+tmp/
 
 # Local environments and editor state.
 .venv/

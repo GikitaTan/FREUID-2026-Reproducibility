@@ -124,18 +124,22 @@ def create_run_paths(
 
 
 def run_paths_from_checkpoint(checkpoint_path: str | Path) -> RunPaths:
-    """Recover the owning run directory from ``run/checkpoints/file.pt``."""
+    """Recover the owning run directory from any checkpoint below ``checkpoints``."""
 
     checkpoint = Path(checkpoint_path).resolve()
-    if checkpoint.parent.name != "checkpoints":
+    checkpoints = next(
+        (parent for parent in checkpoint.parents if parent.name == "checkpoints"),
+        None,
+    )
+    if checkpoints is None:
         raise ValueError(
             "Resume checkpoints must be inside a run's checkpoints directory"
         )
-    run_root = checkpoint.parent.parent
+    run_root = checkpoints.parent
     return RunPaths(
         run_id=run_root.name,
         root=run_root,
-        checkpoints=checkpoint.parent,
+        checkpoints=checkpoints,
         predictions=ensure_dir(run_root / "predictions"),
         log_file=run_root / "train.log",
         metrics_file=run_root / "metrics.jsonl",
@@ -156,22 +160,26 @@ def build_logger(
     logger.setLevel(level)
     logger.propagate = False
 
-    if logger.handlers:
-        return logger
-
     formatter = logging.Formatter(
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
     )
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
+    if not logger.handlers:
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(formatter)
+        logger.addHandler(console_handler)
 
     if log_file is not None:
-        log_path = Path(log_file)
+        log_path = Path(log_file).resolve()
         ensure_dir(log_path.parent)
-        file_handler = logging.FileHandler(log_path, encoding="utf-8")
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
+        existing_files = {
+            Path(handler.baseFilename).resolve()
+            for handler in logger.handlers
+            if isinstance(handler, logging.FileHandler)
+        }
+        if log_path not in existing_files:
+            file_handler = logging.FileHandler(log_path, encoding="utf-8")
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
 
     return logger
 

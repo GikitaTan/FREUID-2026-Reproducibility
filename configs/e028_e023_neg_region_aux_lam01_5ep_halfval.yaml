@@ -1,0 +1,59 @@
+seed: 42
+
+data:
+  root: data
+  train_csv: data/train_labels.csv
+  image_size: 512
+  num_workers: 8
+  input_mode: highres_patch
+  augmentation: weak
+  highres:
+    canvas_width: 1536
+    canvas_height: 960
+    patch_rows: 2
+    patch_columns: 3
+
+model:
+  type: region_mil
+  name: convnext_tiny.fb_in1k
+  pretrained: true
+  in_chans: 3
+  weights_cache_dir: outputs/shared/model_cache
+  mil:
+    pooling: noisy_or
+    group_pooling: two_branch_affine_noisy_or
+    top_k: 2
+    head_dropout: 0.0
+    text_head:
+      type: stripe
+      stripes: 4
+      top_k: 2
+
+train:
+  epochs: 5
+  batch_size: 10
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  validation_fraction: 0.2
+  device: cuda
+  amp: true
+  scheduler: cosine
+  max_steps: 27745
+  validation_interval_steps: 2775
+  log_interval: 200
+  max_train_batches: null
+  max_validation_batches: null
+  save_validation_debug: true
+  save_first_n_step_checkpoints: 10
+  negative_region_loss_weight: 0.1
+
+inference:
+  batch_size: 10
+  device: cuda
+  amp: true
+  private_fill_value: 0.0
+  save_debug_csv: true
+
+output:
+  root: outputs
+  experiment_name: e028_e023_neg_region_aux_lam01_5ep_halfval

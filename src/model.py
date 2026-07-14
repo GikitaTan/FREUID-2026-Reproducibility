@@ -25,32 +25,15 @@ def build_convnext_tiny(
     ``BCEWithLogitsLoss``. Apply ``sigmoid`` only for metrics and inference.
     """
 
-    try:
-        import timm
-    except ImportError as exc:
-        raise ImportError(
-            "timm is required. Install dependencies with "
-            "`pip install -r requirements.txt`."
-        ) from exc
-
-    if weights_cache_dir is not None:
-        cache_directory = Path(weights_cache_dir)
-        cache_directory.mkdir(parents=True, exist_ok=True)
-        torch.hub.set_dir(str(cache_directory))
-
-    model_options = {
-        "pretrained": pretrained,
-        "in_chans": in_chans,
-        "num_classes": num_classes,
-        "drop_rate": drop_rate,
-    }
-    if pretrained and prefer_url_weights:
-        pretrained_config = timm.get_pretrained_cfg(model_name)
-        if pretrained_config.url:
-            # timm otherwise prefers hf_hub_id when both sources exist.
-            model_options["pretrained_cfg_overlay"] = {"hf_hub_id": None}
-
-    return timm.create_model(model_name, **model_options)
+    return _build_timm_model(
+        model_name=model_name,
+        pretrained=pretrained,
+        in_chans=in_chans,
+        num_classes=num_classes,
+        drop_rate=drop_rate,
+        prefer_url_weights=prefer_url_weights,
+        weights_cache_dir=weights_cache_dir,
+    )
 
 
 def _build_timm_model(
@@ -105,8 +88,10 @@ def _as_feature_map(features: Any) -> torch.Tensor:
         raise TypeError(f"Unsupported feature output type: {type(features)!r}")
 
     if features.ndim == 4:
-        # Some timm backbones return ConvNeXt-style NHWC features.
-        if features.shape[1] <= 16 and features.shape[-1] > features.shape[1]:
+        # Some timm backbones return ConvNeXt-style NHWC features. Channel
+        # width is normally larger than both spatial dimensions, even when a
+        # high-resolution input makes H or W greater than 16.
+        if features.shape[-1] > max(features.shape[1], features.shape[2]):
             features = features.permute(0, 3, 1, 2).contiguous()
         return features
     if features.ndim == 2:
@@ -189,10 +174,14 @@ def _optional_size(value: Any) -> tuple[int, int] | None:
     if value is None:
         return None
     if isinstance(value, int):
-        return (value, value)
+        size = (value, value)
     if isinstance(value, (list, tuple)) and len(value) == 2:
-        return (int(value[0]), int(value[1]))
-    raise ValueError(f"Expected optional size as int or pair, got {value!r}")
+        size = (int(value[0]), int(value[1]))
+    elif not isinstance(value, int):
+        raise ValueError(f"Expected optional size as int or pair, got {value!r}")
+    if min(size) <= 0:
+        raise ValueError(f"Size values must be positive, got {size!r}")
+    return size
 
 
 class GapLogitHead(nn.Module):
@@ -234,12 +223,7 @@ class StripeTextHead(nn.Module):
         pooled = self.pool(features).squeeze(-1).transpose(1, 2)
         pooled = self.dropout(pooled)
         stripe_logits = self.classifier(pooled).squeeze(-1)
-        if self.aggregation == "noisy_or":
-            return noisy_or_logits(stripe_logits, dim=1)
-        if self.aggregation == "max":
-            return stripe_logits.max(dim=1).values
-        top_k = min(self.top_k, stripe_logits.shape[1])
-        return stripe_logits.topk(top_k, dim=1).values.mean(dim=1)
+        return aggregate_logits(stripe_logits, self.aggregation, self.top_k)
 
 
 class MultiScaleStripeTextHead(nn.Module):
@@ -274,12 +258,7 @@ class MultiScaleStripeTextHead(nn.Module):
             [coarse_logits[:, None], stripe_logits],
             dim=1,
         )
-        if self.aggregation == "noisy_or":
-            return noisy_or_logits(candidate_logits, dim=1)
-        if self.aggregation == "max":
-            return candidate_logits.max(dim=1).values
-        top_k = min(self.top_k, candidate_logits.shape[1])
-        return candidate_logits.topk(top_k, dim=1).values.mean(dim=1)
+        return aggregate_logits(candidate_logits, self.aggregation, self.top_k)
 
 
 class SpatialGridHead(nn.Module):
@@ -306,12 +285,7 @@ class SpatialGridHead(nn.Module):
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         pooled = self.pool(features).flatten(2).transpose(1, 2)
         cell_logits = self.classifier(self.dropout(pooled)).squeeze(-1)
-        if self.aggregation == "noisy_or":
-            return noisy_or_logits(cell_logits, dim=1)
-        if self.aggregation == "max":
-            return cell_logits.max(dim=1).values
-        top_k = min(self.top_k, cell_logits.shape[1])
-        return cell_logits.topk(top_k, dim=1).values.mean(dim=1)
+        return aggregate_logits(cell_logits, self.aggregation, self.top_k)
 
 
 class ResidualLocalHead(nn.Module):
@@ -348,6 +322,41 @@ def noisy_or_logits(logits: torch.Tensor, dim: int = 1) -> torch.Tensor:
     return log_attack - log_not_attack
 
 
+def aggregate_logits(
+    logits: torch.Tensor,
+    aggregation: str,
+    top_k: int,
+    dim: int = 1,
+) -> torch.Tensor:
+    """Aggregate candidate logits with the shared local-head policy."""
+
+    if aggregation == "noisy_or":
+        return noisy_or_logits(logits, dim=dim)
+    if aggregation == "max":
+        return logits.max(dim=dim).values
+    count = min(max(1, int(top_k)), logits.shape[dim])
+    return logits.topk(count, dim=dim).values.mean(dim=dim)
+
+
+def _partition_patch_indices(
+    patch_count: int,
+    portrait_indices: tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Validate and partition portrait/text patch indices."""
+
+    portrait = tuple(int(index) for index in portrait_indices)
+    if len(set(portrait)) != len(portrait):
+        raise ValueError("portrait_indices must not contain duplicates")
+    if not portrait or any(index < 0 or index >= patch_count for index in portrait):
+        raise ValueError(
+            f"portrait_indices must be non-empty and within [0, {patch_count})"
+        )
+    text = tuple(index for index in range(patch_count) if index not in portrait)
+    if not text:
+        raise ValueError("At least one text patch is required")
+    return portrait, text
+
+
 def _optional_grid(value: Any) -> tuple[int, int]:
     """Parse grid config values as ``[rows, columns]``."""
 
@@ -358,6 +367,16 @@ def _optional_grid(value: Any) -> tuple[int, int]:
     if isinstance(value, (list, tuple)) and len(value) == 2:
         return (int(value[0]), int(value[1]))
     raise ValueError(f"Expected grid as int or pair, got {value!r}")
+
+
+def _optional_indices(value: Any, default: tuple[int, ...]) -> tuple[int, ...]:
+    """Parse an optional sequence of patch indices."""
+
+    if value is None:
+        return default
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"Expected patch indices as a sequence, got {value!r}")
+    return tuple(int(index) for index in value)
 
 
 class RegionMILModel(nn.Module):
@@ -382,8 +401,17 @@ class RegionMILModel(nn.Module):
         residual_alpha: float = 0.25,
         patch_resize: tuple[int, int] | None = None,
         group_pooling: str = "none",
+        type_conditioned_affine: bool = False,
+        type_count: int = 0,
+        default_type_id: int = 0,
         patch_count: int = 6,
         portrait_indices: tuple[int, ...] = (0, 3),
+        region_dropout_p: float = 0.0,
+        head_residual_dropout_p: float = 0.0,
+        portrait_head_residual_dropout_p: float | None = None,
+        text_head_residual_dropout_p: float | None = None,
+        head_residual_dropout_granularity: str = "patch",
+        head_residual_inference_scale: float = 1.0,
         prefer_url_weights: bool = True,
         weights_cache_dir: str | Path | None = "outputs/shared/model_cache",
     ) -> None:
@@ -400,9 +428,48 @@ class RegionMILModel(nn.Module):
         self.top_k = max(1, int(top_k))
         self.patch_resize = patch_resize
         self.group_pooling = group_pooling
-        self.portrait_indices = tuple(int(index) for index in portrait_indices)
-        self.text_indices = tuple(
-            index for index in range(patch_count) if index not in self.portrait_indices
+        self.type_conditioned_affine = bool(type_conditioned_affine)
+        self.type_count = int(type_count)
+        self.default_type_id = int(default_type_id)
+        self.region_dropout_p = float(region_dropout_p)
+        if not 0.0 <= self.region_dropout_p < 1.0:
+            raise ValueError("region_dropout_p must be in [0, 1)")
+        self.head_residual_dropout_p = float(head_residual_dropout_p)
+        if not 0.0 <= self.head_residual_dropout_p < 1.0:
+            raise ValueError("head_residual_dropout_p must be in [0, 1)")
+        self.portrait_head_residual_dropout_p = float(
+            self.head_residual_dropout_p
+            if portrait_head_residual_dropout_p is None
+            else portrait_head_residual_dropout_p
+        )
+        self.text_head_residual_dropout_p = float(
+            self.head_residual_dropout_p
+            if text_head_residual_dropout_p is None
+            else text_head_residual_dropout_p
+        )
+        for name, probability in (
+            ("portrait_head_residual_dropout_p", self.portrait_head_residual_dropout_p),
+            ("text_head_residual_dropout_p", self.text_head_residual_dropout_p),
+        ):
+            if not 0.0 <= probability < 1.0:
+                raise ValueError(f"{name} must be in [0, 1)")
+        self.head_residual_dropout_granularity = str(
+            head_residual_dropout_granularity
+        )
+        if self.head_residual_dropout_granularity not in {"patch", "group"}:
+            raise ValueError(
+                "head_residual_dropout_granularity must be 'patch' or 'group'"
+            )
+        self.head_residual_inference_scale = float(head_residual_inference_scale)
+        if not 0.0 <= self.head_residual_inference_scale <= 1.0:
+            raise ValueError("head_residual_inference_scale must be in [0, 1]")
+        if self.type_conditioned_affine and self.type_count <= 0:
+            raise ValueError("type_count must be positive with type-conditioned affine")
+        if self.type_conditioned_affine and not 0 <= self.default_type_id < self.type_count:
+            raise ValueError("default_type_id must be in [0, type_count)")
+        self.portrait_indices, self.text_indices = _partition_patch_indices(
+            patch_count,
+            portrait_indices,
         )
         self.backbone = TimmFeatureBackbone(
             model_name=backbone_name,
@@ -476,6 +543,11 @@ class RegionMILModel(nn.Module):
         if self.group_pooling == "two_branch_affine_noisy_or":
             self.group_logit_log_scale = nn.Parameter(torch.zeros(2))
             self.group_logit_bias = nn.Parameter(torch.zeros(2))
+        if self.type_conditioned_affine:
+            self.type_portrait_log_scale = nn.Parameter(torch.zeros(self.type_count))
+            self.type_portrait_bias = nn.Parameter(torch.zeros(self.type_count))
+            self.type_text_log_scale = nn.Parameter(torch.zeros(self.type_count))
+            self.type_text_bias = nn.Parameter(torch.zeros(self.type_count))
 
     def _infer_feature_dim(self, in_chans: int) -> int:
         was_training = self.backbone.training
@@ -486,15 +558,6 @@ class RegionMILModel(nn.Module):
             features = self.backbone(dummy)
         self.backbone.train(was_training)
         return int(features.shape[1])
-
-    def _pool_region_probs(self, region_probs: torch.Tensor) -> torch.Tensor:
-        if self.pooling == "noisy_or":
-            keep_prob = (1.0 - region_probs).clamp(min=1e-6, max=1.0)
-            return 1.0 - keep_prob.prod(dim=1)
-        if self.pooling == "topk_mean":
-            top_k = min(self.top_k, region_probs.shape[1])
-            return region_probs.topk(top_k, dim=1).values.mean(dim=1)
-        return region_probs.max(dim=1).values
 
     def _pool_region_logits(self, region_logits: torch.Tensor) -> torch.Tensor:
         """Pool region logits into image logits without probability saturation."""
@@ -509,23 +572,128 @@ class RegionMILModel(nn.Module):
             image_probs = region_probs.max(dim=1).values
         return torch.logit(image_probs.clamp(1e-6, 1.0 - 1e-6))
 
-    def _pool_image_logits(self, region_logits: torch.Tensor) -> torch.Tensor:
-        if self.group_pooling == "none":
-            return self._pool_region_logits(region_logits)
+    def _apply_region_dropout(self, region_logits: torch.Tensor) -> torch.Tensor:
+        """Drop local evidence during training while retaining each semantic group."""
+
+        if not self.training or self.region_dropout_p <= 0.0:
+            return region_logits
+        mask = torch.rand_like(region_logits.float()) < self.region_dropout_p
+        for indices in (self.portrait_indices, self.text_indices):
+            group_mask = mask[:, indices]
+            fully_dropped = group_mask.all(dim=1)
+            if bool(fully_dropped.any()):
+                rows = fully_dropped.nonzero(as_tuple=False).flatten()
+                keep_offsets = torch.randint(
+                    len(indices),
+                    (rows.numel(),),
+                    device=region_logits.device,
+                )
+                keep_columns = torch.tensor(
+                    indices,
+                    device=region_logits.device,
+                    dtype=torch.long,
+                )[keep_offsets]
+                mask[rows, keep_columns] = False
+        return region_logits.masked_fill(mask, -20.0)
+
+    def _combine_common_and_specialized_logits(
+        self,
+        common_logits: torch.Tensor,
+        specialized_logits: torch.Tensor,
+        *,
+        replaces_common: bool = False,
+        dropout_p: float | None = None,
+    ) -> torch.Tensor:
+        """Combine heads while optionally retaining only the shared evidence."""
+
+        if common_logits.shape != specialized_logits.shape:
+            raise ValueError("common and specialized logits must have matching shapes")
+        combined = (
+            specialized_logits
+            if replaces_common
+            else common_logits + specialized_logits
+        )
+        if not self.training:
+            inference_scale = float(
+                getattr(self, "head_residual_inference_scale", 1.0)
+            )
+            # Preserve the pre-scaling inference arithmetic exactly at the
+            # default scale.  Rewriting ``combined`` as
+            # ``common + (combined - common)`` is mathematically identical,
+            # but changes fp16 rounding and therefore alters legacy E050
+            # predictions slightly.
+            if inference_scale == 1.0:
+                return combined
+            return common_logits + inference_scale * (combined - common_logits)
+        probability = float(
+            getattr(self, "head_residual_dropout_p", 0.0)
+            if dropout_p is None
+            else dropout_p
+        )
+        if probability <= 0.0:
+            return combined
+        granularity = getattr(self, "head_residual_dropout_granularity", "patch")
+        mask_shape = (
+            (specialized_logits.shape[0], 1)
+            if granularity == "group"
+            else specialized_logits.shape
+        )
+        drop_mask = torch.rand(
+            mask_shape,
+            device=specialized_logits.device,
+            dtype=torch.float32,
+        ) < probability
+        drop_mask = drop_mask.expand_as(specialized_logits)
+        return torch.where(drop_mask, common_logits, combined)
+
+    def _compute_group_logits(self, region_logits: torch.Tensor) -> torch.Tensor:
+        """Return calibrated portrait/text group logits for two-branch pooling."""
+
         portrait_logits = self._pool_region_logits(
             region_logits[:, self.portrait_indices]
         )
         text_logits = self._pool_region_logits(region_logits[:, self.text_indices])
         group_logits = torch.stack([portrait_logits, text_logits], dim=1)
         if self.group_pooling == "two_branch_affine_noisy_or":
-            group_logits = (
+            return (
                 group_logits * self.group_logit_log_scale.exp()[None, :]
                 + self.group_logit_bias[None, :]
             )
-            return noisy_or_logits(group_logits, dim=1)
-        raise ValueError(f"Unknown group pooling: {self.group_pooling}")
+        return group_logits
 
-    def forward(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
+    def type_regularization(self) -> torch.Tensor:
+        """Return the small identity-preserving regularizer for type affine terms."""
+
+        if not self.type_conditioned_affine:
+            return next(self.parameters()).sum() * 0.0
+        return (
+            self.type_portrait_log_scale.square().mean()
+            + self.type_portrait_bias.square().mean()
+            + self.type_text_log_scale.square().mean()
+            + self.type_text_bias.square().mean()
+        )
+
+    def _resolve_type_ids(
+        self,
+        type_ids: torch.Tensor | None,
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if type_ids is None:
+            return torch.full(
+                (batch_size,), self.default_type_id, dtype=torch.long, device=device
+            )
+        resolved = type_ids.to(device=device, dtype=torch.long).reshape(-1)
+        if resolved.numel() != batch_size:
+            raise ValueError("type_ids must have one value per input image")
+        valid = (resolved >= 0) & (resolved < self.type_count)
+        return torch.where(valid, resolved, torch.full_like(resolved, self.default_type_id))
+
+    def forward(
+        self,
+        images: torch.Tensor,
+        type_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         if images.ndim != 5:
             raise ValueError(
                 "RegionMILModel expects [B, 6, C, H, W] input, "
@@ -548,7 +716,6 @@ class RegionMILModel(nn.Module):
             batch_size,
             region_count,
         )
-        region_logits = common_region_logits.clone()
         portrait_features = region_features[:, self.portrait_indices].reshape(
             batch_size * len(self.portrait_indices),
             *features.shape[1:],
@@ -557,22 +724,67 @@ class RegionMILModel(nn.Module):
             batch_size * len(self.text_indices),
             *features.shape[1:],
         )
-        region_logits[:, self.portrait_indices] += self.portrait_head(
+        portrait_logits = self.portrait_head(
             portrait_features
         ).view(batch_size, len(self.portrait_indices))
+        region_logits = common_region_logits.clone()
+        region_logits[:, self.portrait_indices] = (
+            self._combine_common_and_specialized_logits(
+                common_region_logits[:, self.portrait_indices],
+                portrait_logits,
+                dropout_p=self.portrait_head_residual_dropout_p,
+            )
+        )
         text_logits = self.text_head(text_features).view(
             batch_size,
             len(self.text_indices),
         ).to(region_logits.dtype)
-        if self.text_head_replaces_common:
-            region_logits[:, self.text_indices] = text_logits
-        else:
-            region_logits[:, self.text_indices] += text_logits
+        region_logits[:, self.text_indices] = (
+            self._combine_common_and_specialized_logits(
+                common_region_logits[:, self.text_indices],
+                text_logits,
+                replaces_common=self.text_head_replaces_common,
+                dropout_p=self.text_head_residual_dropout_p,
+            )
+        )
+
+        region_logits = self._apply_region_dropout(region_logits)
 
         region_probs = torch.sigmoid(region_logits.float())
-        image_logits = self._pool_image_logits(region_logits)
+        type_affine: dict[str, torch.Tensor] = {}
+        if self.group_pooling == "none":
+            group_logits = None
+            image_logits = self._pool_region_logits(region_logits)
+        else:
+            group_logits = self._compute_group_logits(region_logits)
+            calibrated_group_logits = group_logits
+            if self.type_conditioned_affine:
+                resolved_type_ids = self._resolve_type_ids(
+                    type_ids, batch_size, group_logits.device
+                )
+                portrait_log_scale = self.type_portrait_log_scale[resolved_type_ids]
+                portrait_bias = self.type_portrait_bias[resolved_type_ids]
+                text_log_scale = self.type_text_log_scale[resolved_type_ids]
+                text_bias = self.type_text_bias[resolved_type_ids]
+                calibrated_group_logits = torch.stack(
+                    [
+                        portrait_log_scale.exp() * group_logits[:, 0] + portrait_bias,
+                        text_log_scale.exp() * group_logits[:, 1] + text_bias,
+                    ],
+                    dim=1,
+                )
+                type_affine = {
+                    "type_ids": resolved_type_ids,
+                    "portrait_group_calibrated_logits": calibrated_group_logits[:, 0],
+                    "text_group_calibrated_logits": calibrated_group_logits[:, 1],
+                    "type_portrait_log_scale": portrait_log_scale,
+                    "type_portrait_bias": portrait_bias,
+                    "type_text_log_scale": text_log_scale,
+                    "type_text_bias": text_bias,
+                }
+            image_logits = noisy_or_logits(calibrated_group_logits, dim=1)
         image_probs = torch.sigmoid(image_logits.float())
-        return {
+        output = {
             "image_logits": image_logits,
             "logits": image_logits,
             "image_probs": image_probs,
@@ -581,6 +793,185 @@ class RegionMILModel(nn.Module):
             "region_logits": region_logits,
             "region_probs": region_probs,
         }
+        if group_logits is not None:
+            output.update(
+                {
+                    "group_logits": group_logits,
+                    "portrait_group_logits": group_logits[:, 0],
+                    "text_group_logits": group_logits[:, 1],
+                }
+            )
+        output.update(type_affine)
+        return output
+
+
+class PortraitTextStripMILModel(nn.Module):
+    """E035: two E034 portrait patches plus six right-side text strips."""
+
+    def __init__(
+        self,
+        backbone_name: str = "convnext_tiny.fb_in1k",
+        pretrained: bool = True,
+        in_chans: int = 3,
+        head_dropout: float = 0.0,
+        group_pooling: str = "two_branch_affine_noisy_or",
+        type_conditioned_affine: bool = False,
+        type_count: int = 0,
+        default_type_id: int = 0,
+        prefer_url_weights: bool = True,
+        weights_cache_dir: str | Path | None = "outputs/shared/model_cache",
+    ) -> None:
+        super().__init__()
+        if group_pooling != "two_branch_affine_noisy_or":
+            raise ValueError("PortraitTextStripMILModel requires two-branch noisy-or")
+        self.group_pooling = group_pooling
+        self.type_conditioned_affine = bool(type_conditioned_affine)
+        self.type_count = int(type_count)
+        self.default_type_id = int(default_type_id)
+        if self.type_conditioned_affine and self.type_count <= 0:
+            raise ValueError("type_count must be positive with type-conditioned affine")
+        if self.type_conditioned_affine and not 0 <= self.default_type_id < self.type_count:
+            raise ValueError("default_type_id must be in [0, type_count)")
+        self.backbone = TimmFeatureBackbone(
+            model_name=backbone_name,
+            pretrained=pretrained,
+            in_chans=in_chans,
+            prefer_url_weights=prefer_url_weights,
+            weights_cache_dir=weights_cache_dir,
+        )
+        feature_dim = self._infer_feature_dim(in_chans)
+        # This is the requested text GAP -> Linear head. It is shared with the
+        # E034 portrait common branch so all compatible E034 weights transfer.
+        self.common_head = GapLogitHead(feature_dim, dropout=head_dropout)
+        self.portrait_head = GapLogitHead(feature_dim, dropout=head_dropout)
+        self.group_logit_log_scale = nn.Parameter(torch.zeros(2))
+        self.group_logit_bias = nn.Parameter(torch.zeros(2))
+        if self.type_conditioned_affine:
+            self.type_portrait_log_scale = nn.Parameter(torch.zeros(self.type_count))
+            self.type_portrait_bias = nn.Parameter(torch.zeros(self.type_count))
+            self.type_text_log_scale = nn.Parameter(torch.zeros(self.type_count))
+            self.type_text_bias = nn.Parameter(torch.zeros(self.type_count))
+
+    def _infer_feature_dim(self, in_chans: int) -> int:
+        was_training = self.backbone.training
+        self.backbone.eval()
+        with torch.inference_mode():
+            features = self.backbone(torch.zeros(1, in_chans, 480, 512))
+        self.backbone.train(was_training)
+        return int(features.shape[1])
+
+    def type_regularization(self) -> torch.Tensor:
+        if not self.type_conditioned_affine:
+            return next(self.parameters()).sum() * 0.0
+        return (
+            self.type_portrait_log_scale.square().mean()
+            + self.type_portrait_bias.square().mean()
+            + self.type_text_log_scale.square().mean()
+            + self.type_text_bias.square().mean()
+        )
+
+    def _resolve_type_ids(
+        self,
+        type_ids: torch.Tensor | None,
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if type_ids is None:
+            return torch.full(
+                (batch_size,), self.default_type_id, dtype=torch.long, device=device
+            )
+        resolved = type_ids.to(device=device, dtype=torch.long).reshape(-1)
+        if resolved.numel() != batch_size:
+            raise ValueError("type_ids must have one value per input image")
+        valid = (resolved >= 0) & (resolved < self.type_count)
+        return torch.where(valid, resolved, torch.full_like(resolved, self.default_type_id))
+
+    @staticmethod
+    def _validate_inputs(images: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        if not isinstance(images, dict):
+            raise TypeError("PortraitTextStripMILModel expects a portrait/text image dict")
+        portraits = images.get("portrait")
+        text = images.get("text")
+        if not isinstance(portraits, torch.Tensor) or not isinstance(text, torch.Tensor):
+            raise TypeError("Portrait/text inputs must be tensors")
+        if portraits.ndim != 5 or text.ndim != 5:
+            raise ValueError("Portrait/text inputs must have shape [B, N, C, H, W]")
+        if portraits.shape[1] != 2 or text.shape[1] != 6 or portraits.shape[0] != text.shape[0]:
+            raise ValueError("E035 expects two portrait patches and six text strips")
+        return portraits, text
+
+    def forward(
+        self,
+        images: dict[str, torch.Tensor],
+        type_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        portraits, text = self._validate_inputs(images)
+        batch_size, _, channels, portrait_height, portrait_width = portraits.shape
+        _, _, _, text_height, text_width = text.shape
+        portrait_features = self.backbone(
+            portraits.reshape(batch_size * 2, channels, portrait_height, portrait_width)
+        )
+        text_features = self.backbone(
+            text.reshape(batch_size * 6, channels, text_height, text_width)
+        )
+        portrait_logits = (
+            self.common_head(portrait_features) + self.portrait_head(portrait_features)
+        ).view(batch_size, 2)
+        text_logits = self.common_head(text_features).view(batch_size, 6)
+        region_logits = torch.cat([portrait_logits, text_logits], dim=1)
+        group_logits = torch.stack(
+            [
+                noisy_or_logits(portrait_logits, dim=1),
+                noisy_or_logits(text_logits, dim=1),
+            ],
+            dim=1,
+        )
+        group_logits = (
+            group_logits * self.group_logit_log_scale.exp()[None, :]
+            + self.group_logit_bias[None, :]
+        )
+        calibrated_group_logits = group_logits
+        type_affine: dict[str, torch.Tensor] = {}
+        if self.type_conditioned_affine:
+            resolved_type_ids = self._resolve_type_ids(
+                type_ids, batch_size, group_logits.device
+            )
+            portrait_log_scale = self.type_portrait_log_scale[resolved_type_ids]
+            portrait_bias = self.type_portrait_bias[resolved_type_ids]
+            text_log_scale = self.type_text_log_scale[resolved_type_ids]
+            text_bias = self.type_text_bias[resolved_type_ids]
+            calibrated_group_logits = torch.stack(
+                [
+                    portrait_log_scale.exp() * group_logits[:, 0] + portrait_bias,
+                    text_log_scale.exp() * group_logits[:, 1] + text_bias,
+                ],
+                dim=1,
+            )
+            type_affine = {
+                "type_ids": resolved_type_ids,
+                "portrait_group_calibrated_logits": calibrated_group_logits[:, 0],
+                "text_group_calibrated_logits": calibrated_group_logits[:, 1],
+                "type_portrait_log_scale": portrait_log_scale,
+                "type_portrait_bias": portrait_bias,
+                "type_text_log_scale": text_log_scale,
+                "type_text_bias": text_bias,
+            }
+        image_logits = noisy_or_logits(calibrated_group_logits, dim=1)
+        image_probs = torch.sigmoid(image_logits.float())
+        output = {
+            "image_logits": image_logits,
+            "logits": image_logits,
+            "image_probs": image_probs,
+            "local_mil_probs": image_probs,
+            "global_probs": image_probs,
+            "region_logits": region_logits,
+            "region_probs": torch.sigmoid(region_logits.float()),
+            "group_logits": group_logits,
+            "portrait_group_logits": group_logits[:, 0],
+            "text_group_logits": group_logits[:, 1],
+        }
+        output.update(type_affine)
+        return output
 
 
 class DualBackboneRegionMILModel(nn.Module):
@@ -616,9 +1007,9 @@ class DualBackboneRegionMILModel(nn.Module):
         self.top_k = max(1, int(top_k))
         self.text_resize = text_resize
         self.portrait_resize = portrait_resize
-        self.portrait_indices = tuple(int(index) for index in portrait_indices)
-        self.text_indices = tuple(
-            index for index in range(patch_count) if index not in self.portrait_indices
+        self.portrait_indices, self.text_indices = _partition_patch_indices(
+            patch_count,
+            portrait_indices,
         )
         self.text_backbone = TimmFeatureBackbone(
             model_name=text_backbone_name,
@@ -675,13 +1066,7 @@ class DualBackboneRegionMILModel(nn.Module):
 
     def _pool_region_logits(self, region_logits: torch.Tensor) -> torch.Tensor:
         if self.pooling == "noisy_or":
-            log_not_attack = F.logsigmoid(-region_logits.float()).sum(dim=1)
-            log_not_attack = torch.minimum(
-                log_not_attack,
-                torch.full_like(log_not_attack, -1e-6),
-            )
-            log_attack = torch.log(-torch.expm1(log_not_attack))
-            return log_attack - log_not_attack
+            return noisy_or_logits(region_logits, dim=1)
         region_probs = torch.sigmoid(region_logits.float())
         if self.pooling == "topk_mean":
             top_k = min(self.top_k, region_probs.shape[1])
@@ -767,6 +1152,9 @@ def build_model_from_config(
             in_chans=int(model_config.get("in_chans", 3)),
             num_classes=int(model_config.get("num_classes", 1)),
             drop_rate=float(model_config.get("drop_rate", 0.0)),
+            prefer_url_weights=bool(
+                model_config.get("prefer_url_weights", True)
+            ),
             weights_cache_dir=model_config.get(
                 "weights_cache_dir",
                 "outputs/shared/model_cache",
@@ -796,10 +1184,57 @@ def build_model_from_config(
             residual_alpha=float(mil_config.get("residual_alpha", 0.25)),
             patch_resize=_optional_size(mil_config.get("patch_resize")),
             group_pooling=str(mil_config.get("group_pooling", "none")),
+            type_conditioned_affine=bool(
+                mil_config.get("type_conditioned_affine", False)
+            ),
+            type_count=int(mil_config.get("type_count", 0)),
+            default_type_id=int(mil_config.get("default_type_id", 0)),
+            patch_count=int(mil_config.get("patch_count", 6)),
+            portrait_indices=_optional_indices(
+                mil_config.get("portrait_indices"),
+                (0, 3),
+            ),
+            region_dropout_p=float(mil_config.get("region_dropout_p", 0.0)),
+            head_residual_dropout_p=float(
+                mil_config.get("head_residual_dropout_p", 0.0)
+            ),
+            portrait_head_residual_dropout_p=(
+                float(mil_config["portrait_head_residual_dropout_p"])
+                if "portrait_head_residual_dropout_p" in mil_config
+                else None
+            ),
+            text_head_residual_dropout_p=(
+                float(mil_config["text_head_residual_dropout_p"])
+                if "text_head_residual_dropout_p" in mil_config
+                else None
+            ),
+            head_residual_dropout_granularity=str(
+                mil_config.get("head_residual_dropout_granularity", "patch")
+            ),
+            head_residual_inference_scale=float(
+                mil_config.get("head_residual_inference_scale", 1.0)
+            ),
+            prefer_url_weights=bool(
+                model_config.get("prefer_url_weights", True)
+            ),
             weights_cache_dir=model_config.get(
                 "weights_cache_dir",
                 "outputs/shared/model_cache",
             ),
+        )
+    if model_type in {"portrait_text_strip_mil", "e035_portrait_text_strip_mil"}:
+        mil_config = model_config.get("mil", {})
+        return PortraitTextStripMILModel(
+            backbone_name=str(model_config.get("name", "convnext_tiny.fb_in1k")),
+            pretrained=pretrained,
+            in_chans=int(model_config.get("in_chans", 3)),
+            head_dropout=float(mil_config.get("head_dropout", 0.0)),
+            group_pooling=str(mil_config.get("group_pooling", "two_branch_affine_noisy_or")),
+            type_conditioned_affine=bool(mil_config.get("type_conditioned_affine", False)),
+            type_count=int(mil_config.get("type_count", 0)),
+            default_type_id=int(mil_config.get("default_type_id", 0)),
+            prefer_url_weights=bool(model_config.get("prefer_url_weights", True)),
+            weights_cache_dir=model_config.get("weights_cache_dir", "outputs/shared/model_cache"),
         )
     if model_type in {"region_mil_dual_backbone", "dual_backbone_region_mil"}:
         mil_config = model_config.get("mil", {})
@@ -823,6 +1258,14 @@ def build_model_from_config(
             text_resize=_optional_size(mil_config.get("text_resize")),
             portrait_resize=_optional_size(
                 mil_config.get("portrait_resize", (512, 512))
+            ),
+            patch_count=int(mil_config.get("patch_count", 6)),
+            portrait_indices=_optional_indices(
+                mil_config.get("portrait_indices"),
+                (0, 3),
+            ),
+            prefer_url_weights=bool(
+                model_config.get("prefer_url_weights", True)
             ),
             weights_cache_dir=model_config.get(
                 "weights_cache_dir",

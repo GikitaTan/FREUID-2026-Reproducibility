@@ -15,18 +15,20 @@ from typing import Any
 import pandas as pd
 import torch
 from torch import nn
-from torch.utils.data import DataLoader
 
 from .dataset import (
-    FREUIDDataset,
-    build_transforms,
     leave_one_type_out_split,
     stratified_group_train_validation_split,
     stratified_train_validation_split,
 )
 from .metrics import compute_binary_metrics
-from .model import build_convnext_tiny
-from .train import autocast_context, select_device
+from .model import build_model_from_config
+from .train import (
+    autocast_context,
+    build_data_pipeline,
+    extract_image_logits,
+    select_device,
+)
 from .utils import ensure_dir, seed_everything
 
 
@@ -152,31 +154,12 @@ def predict_validation(
 
     source_frame = pd.read_csv(data_config.get("train_csv", "data/train_labels.csv"))
     train_frame, validation_frame = reconstruct_split(source_frame, config)
-    dataset = FREUIDDataset(
-        frame=validation_frame,
-        data_root=data_config.get("root", "data"),
-        transform=build_transforms(
-            int(data_config.get("image_size", 224)),
-            training=False,
-        ),
-    )
-    loader = DataLoader(
-        dataset,
-        batch_size=int(train_config.get("batch_size", 32)),
-        shuffle=False,
-        num_workers=int(data_config.get("num_workers", 0)),
-        pin_memory=torch.cuda.is_available(),
-    )
+    _, loader = build_data_pipeline(config)
 
     device = select_device(str(train_config.get("device", "auto")))
-    model = build_convnext_tiny(
-        model_name=str(model_config.get("name", "convnext_tiny.fb_in1k")),
-        pretrained=False,
-        num_classes=int(model_config.get("num_classes", 1)),
-        weights_cache_dir=model_config.get(
-            "weights_cache_dir",
-            "outputs/shared/model_cache",
-        ),
+    model = build_model_from_config(
+        model_config,
+        pretrained_override=False,
     )
     model.load_state_dict(checkpoint["model"])
     model.to(device).eval()
@@ -190,7 +173,7 @@ def predict_validation(
         images = batch["image"].to(device, non_blocking=True)
         targets = batch["label"].to(device, non_blocking=True)
         with autocast_context(device, amp_enabled):
-            logits = model(images).squeeze(1)
+            logits = extract_image_logits(model(images))
             batch_losses = criterion(logits, targets)
         ids.extend(batch["id"])
         # Use raw FP32 logits for exact ROC ordering. FP16 sigmoid can round

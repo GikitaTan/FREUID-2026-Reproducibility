@@ -1,5 +1,109 @@
 # 项目进度
 
+## 2026-07-13 E046-E051b public 反馈
+
+- public LB：E047 p=2% 新 seed `0.00300`、E046 p=1% `0.00328`、E050
+  shared-head residual dropout `0.00286`、E051b local splice `0.00305`、
+  E048 p=3% `0.00305`、E049 continuation `0.00339`。
+- E047 跨 seed 复现 E044c `0.00305`，确认 2% region dropout 稳定；不再做
+  随机种子复现。1% 正则不足，3% 无额外收益，停止 region dropout 强度扫描。
+- E050 成为当前最佳，说明训练时让 portrait/text 专用头偶尔回退 shared common
+  head 能减少已知版式依赖；下一轮集中扫描 2.5%/10% 强度并拆分两个分支。
+- E051b 与 2% baseline 持平，保留 private 新伪造方式价值；下一轮只测试一次
+  E050 + 0.5% local splice 单模型组合，不继续扫描 splice 概率。
+- E049 再次验证 continuation 退化；停止所有同类二阶段续训。
+
+## 2026-07-13 E046-E051b dropout 与 private OOD 扫描
+
+- 完成 patch evidence dropout 剂量与随机种子扫描：E046 p=1%、E047 p=2%
+  新 seed、E048 p=3%。E047 与当前最佳 E044c 的 public Spearman 为
+  `0.998974`、probability MAE 为 `0.000431`，两次相对 E040 的改变方向
+  `99.81%` 一致，确认 2% 机制不是单次随机偶然。
+- E048 与 E044c Spearman `0.999914`，是同方向略强剂量；p=3% 仍稳定，
+  而历史 p=5%/15% 保持中止。
+- 完成 E049：从 E044c 以 1% dropout 和超低 LR 再续 half epoch；相对 E044c
+  Spearman `0.999706`，97.15% 继续放大首阶段方向。鉴于普通 continuation 的
+  public 历史退化，降为最后/可选诊断。
+- 新增 `head_residual_dropout_p` 并完成 E050：训练时专用 portrait/text head
+  偶尔回退 shared common head，推理关闭且不新增参数；用于 private 新证件布局。
+- 新增同类型 bona-fide local splice。E051 的 3% 强度因合成样本主导梯度在
+  step 600 中止；E051b 降到 0.5%，half epoch 约 100 个合成样本，最终 train
+  loss `0.105104`，正常完成，用于 private 新局部伪造方式。
+- E046/E047/E048/E049/E050/E051b 均已生成完整 submission；逐份验证
+  142,818 行、ID 顺序、7,821 public、134,997 private placeholder、NaN/范围
+  全部通过。
+- 新增 region dropout、head residual dropout 和 local splice 回归覆盖；18 项
+  unittest、Ruff、compileall、`git diff --check` 全部通过，旧 E040 checkpoint
+  可严格加载。
+
+## 2026-07-13 E043-E045 public 反馈
+
+- E043 stronger hard-pair、E045 weak-layout、E044c 2% patch dropout public LB
+  分别为 0.00366、0.00432、0.00305。
+- stronger hard-pair 超过 E040 最佳强度后轻微退化；停止继续增加 pairwise 权重。
+- weak-layout 虽符合新证件 OOD 假设，但 public 代价过大，不作为主模型方向。
+- 2% patch dropout 相对 E040 0.00361 提升约 15.5%，成为当前最佳，并同时
+  降低固定 patch/已知版式依赖；下一轮集中做 1%/2%新 seed/3% 强度与保守收尾。
+
+## 2026-07-12 public 反馈与 private OOD 实验
+
+- public LB 反馈：E034/E038 rank 均 0.00383；E038 half/full probability 分别
+  0.00392/0.00426；E034 temperature 0.90/0.75 分别 0.00362/0.00392；
+  E040 hard-pair 0.00361，成为当前最佳。
+- 结论：普通全数据 BCE 续训越久越差；更强 sigmoid ties 也变差；停止这两类搜索。
+- 新增 batch hard-pair ranking loss；低权重 E040 获得唯一正向 public 反馈。
+- E039 label smoothing 诊断与 public 排序变化过大，排除。
+- E042 新 seed 超低 LR 普通续训继续记忆现有数据，排除。
+- 完成 E043 stronger hard-pair：相对 E040 Spearman 0.999968，待 public。
+- 新增 region evidence dropout；p=0.15/0.05 过强并在早期安全停止，p=0.02
+  完成且关闭 dropout 后诊断 FREUID 0，作为 private 新伪造位置候选。
+- 新增 `weak_layout`：轻平移/缩放/旋转，不使用强几何破坏；E045 完成且诊断
+  FREUID 0，作为 private 新证件布局候选。
+- 新增可强制关闭 public type metadata 的推理开关；确认 E038 type-aware/default
+  几乎完全一致，无需重复提交。
+- 16 项回归测试、Ruff、compileall、真实 highres batch smoke test通过。
+
+## 2026-07-11 E036-E038 单模型提分实验
+
+- 审计确认 E034 的 public type affine 实际一直走 identity default，0.00362 的
+  提升主要来自低 LR 续训；后续不再堆无 public 元数据支撑的校准头。
+- 发现 E034 last public sigmoid 概率只有 329 个唯一值，而 raw logits 有
+  4,085 个；新增 raw-logit rank submission，避免排序指标被数值饱和 ties 限制。
+- 新增低分辨率证件版式分类器与 public metadata sidecar；五类分层留出准确率
+  100%，支持 type-conditioned 单模型真实走对应类型分支。
+- 新增 `include_validation_in_training`，用于最终 leaderboard continuation 把全部
+  69,352 张标注图交给 optimizer；重叠 validation 明确只作数值诊断。
+- E037 从 E034 last 出发冻结 backbone、全数据只调融合头 1 epoch；full public
+  raw-logit Spearman vs E034 为 0.999946，变化较小。
+- E038 从 E034 last 出发以 backbone 2e-6 / heads 1e-5 训练 half epoch；
+  diagnostic val loss 0.001645，public raw-logit Spearman vs E034 为 0.999430，
+  是当前优先 public 验证的新训练候选。
+- 新增从保存的 raw-logit debug CSV 无 GPU 生成 probability/rank 完整 submission
+  的工具，并逐字节验证与标准 inference rank 输出一致。
+- 修复 step-based 训练在中途 validation 后吞吐日志分子未重置的问题。
+- 14 项回归测试、compileall 和 submission 完整性检查通过。
+
+## 2026-07-10 全项目代码审查与修复
+
+- 通读主训练/推理、CV、指标、绘图、EdgeDoc、TruFor、线性校准器与脚本。
+- 修复 NumPy 1.x 下 `np.trapezoid` 不存在、导致验证指标直接失败的问题。
+- 修复高分辨率 NHWC 特征图在空间尺寸大于 16 时可能被当作 NCHW 的问题。
+- 合并重复的 timm 构建、局部 logit 聚合和 noisy-or 实现，并补充 patch、
+  augmentation、DataLoader 与 auxiliary loss 配置校验。
+- checkpoint 新增 AMP GradScaler 状态；恢复扩展训练时，余弦 scheduler 会采用
+  新的目标步数/epoch 数，不再被旧 checkpoint 的 `T_max` 静默覆盖。
+- 验证只对确实缺少双类别的小型 debug 集返回 NaN，不再吞掉其他 `ValueError`。
+- EdgeDoc 恢复优先复用 `noiseprint.existing_dirs` 的既有 Noiseprint++ 数组，
+  避免无意义地重新运行大模型；补充 cache shape 与 submission 校验。
+- TruFor head 的纯 infer 阶段不再加载完整 TruFor，features 阶段完成后也及时释放
+  主模型显存。
+- 线性校准器禁用不必要的预训练权重下载，修复 CPU 上 best state 未 clone 的风险，
+  并补充复用 logit、public 覆盖和 submission 完整性校验。
+- `audit_validation` 现支持普通分类器、highres region MIL 与缓存输入模型。
+- 修复 FREUID=0 绘图点被放到不合理 `1e-12` 下限的问题。
+- 新增 `tests/test_core_logic.py`；11 个回归测试、Ruff、compileall、真实数据
+  smoke test、E023 历史 checkpoint 严格加载均通过。
+
 ## 2026-06-16 项目迁移交接
 
 - 新增根目录 `HANDOFF.md`，用于项目移动后给新 Codex 对话恢复上下文。

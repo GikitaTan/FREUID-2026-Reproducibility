@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import random
 import sys
 import time
 from contextlib import nullcontext
@@ -24,7 +23,6 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import yaml
 from PIL import Image
 from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 from sklearn.model_selection import train_test_split
@@ -33,7 +31,7 @@ from tqdm import tqdm
 
 from .edgedoc_model import EdgeDocClassifier
 from .metrics import compute_binary_metrics
-from .utils import append_jsonl
+from .utils import append_jsonl, load_yaml, seed_everything
 
 
 def log_stage(message: str) -> None:
@@ -72,24 +70,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_config(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        config = yaml.safe_load(handle)
-    if not isinstance(config, dict):
-        raise ValueError(f"Expected a mapping in {path}")
-    return config
-
-
 def resolve(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
-
-
-def seed_everything(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 def atomic_json(path: Path, value: Any) -> None:
@@ -179,11 +161,16 @@ def read_noiseprint(path: Path, channel: int) -> np.ndarray:
         array = np.load(path, allow_pickle=False)
     array = np.asarray(array, dtype=np.float32)
     if array.ndim == 3:
-        if not 0 <= channel < array.shape[0]:
+        if array.shape[0] <= 4 and 0 <= channel < array.shape[0]:
+            array = array[channel]
+        elif array.shape[-1] <= 4 and 0 <= channel < array.shape[-1]:
+            array = array[..., channel]
+        else:
             raise ValueError(f"Noiseprint channel {channel} is invalid for {path}")
-        array = array[channel]
     if array.ndim != 2:
         raise ValueError(f"Expected a 2D Noiseprint map in {path}, got {array.shape}")
+    if not np.isfinite(array).all():
+        raise ValueError(f"Noiseprint map contains non-finite values: {path}")
     return array
 
 
@@ -227,6 +214,13 @@ def cache_frame(
     noiseprint_config = config["noiseprint"]
     cache_config = config.get("cache", {})
     amp_enabled = bool(noiseprint_config.get("amp", False))
+    existing_directories = [
+        resolve(directory) for directory in noiseprint_config.get("existing_dirs", [])
+    ]
+    noiseprint_channel = int(noiseprint_config.get("channel", 0))
+    index_flush_every = int(cache_config.get("index_flush_every", 250))
+    if index_flush_every <= 0:
+        raise ValueError("cache.index_flush_every must be positive")
     model: nn.Module | None = None
     records: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
@@ -265,13 +259,25 @@ def cache_frame(
                 raise FileNotFoundError(f"Image not found: {image_path}")
             rgb = load_rgb(image_path)
 
-            if model is None:
-                model = build_noiseprint_model(
-                    resolve(noiseprint_config["source_dir"]),
-                    resolve(noiseprint_config["weights"]),
-                    device,
+            existing_noiseprint = find_existing_noiseprint(
+                image_id,
+                existing_directories,
+            )
+            if existing_noiseprint is not None:
+                noiseprint = read_noiseprint(
+                    existing_noiseprint,
+                    channel=noiseprint_channel,
                 )
-            noiseprint = extract_noiseprint(model, rgb, device, amp_enabled)
+                noiseprint_source = str(existing_noiseprint)
+            else:
+                if model is None:
+                    model = build_noiseprint_model(
+                        resolve(noiseprint_config["source_dir"]),
+                        resolve(noiseprint_config["weights"]),
+                        device,
+                    )
+                noiseprint = extract_noiseprint(model, rgb, device, amp_enabled)
+                noiseprint_source = "generated"
 
             if noiseprint.shape != rgb.shape[:2]:
                 raise ValueError(
@@ -291,7 +297,7 @@ def cache_frame(
                     "id": image_id,
                     "path": str(output_path),
                     "shape": list(edgedoc_input.shape),
-                    "noiseprint_source": "generated",
+                    "noiseprint_source": noiseprint_source,
                 }
             )
         except Exception as error:
@@ -307,7 +313,7 @@ def cache_frame(
             atomic_json(cache_dir / "failures.json", failures)
             continue
 
-        if len(records) % int(cache_config.get("index_flush_every", 250)) == 0:
+        if len(records) % index_flush_every == 0:
             atomic_json(
                 cache_dir / "index.json",
                 {
@@ -366,6 +372,8 @@ class CachedEdgeDocDataset(Dataset):
         with np.load(path, allow_pickle=False) as archive:
             array = archive["input"].astype(np.float32)
         tensor = torch.from_numpy(array)
+        if tensor.ndim != 3 or tensor.shape[0] != 2:
+            raise ValueError(f"Expected [2,H,W] input in {path}, got {tuple(tensor.shape)}")
         if self.image_size > 0 and tensor.shape[-2:] != (
             self.image_size,
             self.image_size,
@@ -453,6 +461,10 @@ def available_frame(
 def split_training_frame(
     frame: pd.DataFrame, validation_fraction: float, seed: int
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    if not 0.0 < validation_fraction < 1.0:
+        raise ValueError("validation_fraction must be between 0 and 1")
+    if frame["label"].nunique() < 2:
+        raise ValueError("Training data must contain both labels")
     strata = frame[["type", "label"]].astype(str).agg("|".join, axis=1)
     counts = strata.value_counts()
     if (counts < 2).any():
@@ -739,15 +751,28 @@ def infer(
             probabilities.extend(torch.sigmoid(logits.float()).cpu().tolist())
 
     public_scores = pd.DataFrame({"id": ids, "label": probabilities})
+    if public_scores["id"].duplicated().any():
+        raise RuntimeError("Inference produced duplicate public IDs")
+    if not public_scores["label"].between(0.0, 1.0).all():
+        raise RuntimeError("Inference produced probabilities outside [0, 1]")
+    if not allow_partial and len(public_scores) != len(frame):
+        raise RuntimeError("Inference did not cover every local public image")
     public_scores.to_csv(output_dir / "public_scores.csv", index=False)
     sample = pd.read_csv(resolve(data_config["sample_submission"]))
+    if sample["id"].duplicated().any():
+        raise ValueError("Sample submission contains duplicate IDs")
     score_by_id = public_scores.set_index("id")["label"]
     submission = sample[["id"]].copy()
-    submission["label"] = float(config["inference"]["private_fill_value"])
+    private_fill_value = float(config["inference"]["private_fill_value"])
+    if not 0.0 <= private_fill_value <= 1.0:
+        raise ValueError("inference.private_fill_value must be between 0 and 1")
+    submission["label"] = private_fill_value
     public_mask = submission["id"].isin(score_by_id.index)
     submission.loc[public_mask, "label"] = submission.loc[public_mask, "id"].map(
         score_by_id
     )
+    if submission["label"].isna().any():
+        raise RuntimeError("Submission contains missing labels")
     submission_path = output_dir / "submission.csv"
     submission.to_csv(submission_path, index=False)
     atomic_json(
@@ -785,7 +810,7 @@ def main() -> None:
     log_stage("main start")
     args = parse_args()
     log_stage(f"parsed args stage={args.stage}")
-    config = load_config(args.config)
+    config = load_yaml(args.config)
     log_stage(f"loaded config {args.config}")
     seed_everything(int(config["seed"]))
     device = torch.device(args.device)

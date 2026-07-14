@@ -1,5 +1,9 @@
 # The FREUID Challenge 2026 - IJCAI-ECAI
 
+> **Reproducibility package:** see [REPRODUCIBILITY.md](REPRODUCIBILITY.md) for
+> the frozen E050 code, final checkpoint, official data layout, and exact native
+> inference command. The technical report is available under [`report/`](report/).
+
 ## 项目目标
 
 本项目用于参加 Kaggle 比赛 **The FREUID Challenge 2026 - IJCAI-ECAI**。

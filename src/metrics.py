@@ -116,7 +116,8 @@ def compute_audet(
         pos_label=1,
     )
     apcer_values = 1.0 - true_positive_rates
-    return float(np.trapezoid(apcer_values, bpcer_values))
+    trapezoid = getattr(np, "trapezoid", np.trapz)
+    return float(trapezoid(apcer_values, bpcer_values))
 
 
 def compute_freuid_score(audet: float, apcer_at_1pct_bpcer: float) -> float:

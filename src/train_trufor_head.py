@@ -10,7 +10,6 @@ import argparse
 import copy
 import json
 import os
-import random
 import sys
 import time
 from contextlib import nullcontext
@@ -21,7 +20,6 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import yaml
 from PIL import Image
 from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
@@ -29,6 +27,7 @@ from torch.utils.data import DataLoader, Dataset, TensorDataset
 from tqdm import tqdm
 
 from .metrics import compute_binary_metrics
+from .utils import load_yaml, seed_everything
 
 
 def parse_args() -> argparse.Namespace:
@@ -57,21 +56,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_config(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        return yaml.safe_load(handle)
-
-
 def resolve(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
-
-
-def seed_everything(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 class TruForImageDataset(Dataset):
@@ -194,6 +180,8 @@ def extract_features(
     rebuild: bool,
     model_metadata: dict[str, Any],
 ) -> Path:
+    if image_size <= 0 or batch_size <= 0 or flush_every <= 0:
+        raise ValueError("image_size, batch_size, and flush_every must be positive")
     cache_metadata = {
         **model_metadata,
         "image_size": image_size,
@@ -337,6 +325,8 @@ def train_head(
         if bool(train_config.get("use_pos_weight", True)):
             positives = float(train_labels.sum().item())
             negatives = float(len(train_labels) - positives)
+            if positives <= 0 or negatives <= 0:
+                raise ValueError("Each training fold must contain both labels")
             pos_weight = torch.tensor([negatives / positives], device=device)
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
         optimizer = torch.optim.AdamW(
@@ -489,16 +479,23 @@ def infer_submission(
     public_scores.to_csv(output_dir / "public_scores.csv", index=False)
 
     sample = pd.read_csv(resolve(config["data"]["sample_submission"]))
+    if sample["id"].duplicated().any():
+        raise ValueError("Sample submission contains duplicate IDs")
     score_by_id = public_scores.set_index("id")["label"]
     local_test_ids = {path.stem for path in resolve(config["data"]["test_dir"]).glob("*.jpeg")}
     if set(ids) != local_test_ids:
         raise ValueError(
             "Test feature cache is incomplete. Run the full features stage before inference."
         )
+    private_fill_value = float(config["inference"]["private_fill_value"])
+    if not 0.0 <= private_fill_value <= 1.0:
+        raise ValueError("inference.private_fill_value must be between 0 and 1")
     submission = sample[["id"]].copy()
-    submission["label"] = float(config["inference"]["private_fill_value"])
+    submission["label"] = private_fill_value
     public_mask = submission["id"].isin(score_by_id.index)
     submission.loc[public_mask, "label"] = submission.loc[public_mask, "id"].map(score_by_id)
+    if submission["label"].isna().any():
+        raise RuntimeError("Submission contains missing labels")
     submission_path = output_dir / "submission.csv"
     submission.to_csv(submission_path, index=False)
 
@@ -522,31 +519,31 @@ def infer_submission(
 
 def main() -> None:
     args = parse_args()
-    config = load_config(args.config)
+    config = load_yaml(args.config)
     seed_everything(int(config["seed"]))
     device = torch.device(args.device)
     output_dir = resolve(config["output"]["root"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    train_paths = sorted(resolve(config["data"]["train_dir"]).glob("*.jpeg"))
-    test_paths = sorted(resolve(config["data"]["test_dir"]).glob("*.jpeg"))
-    if args.max_train_images is not None:
-        train_paths = train_paths[: args.max_train_images]
-    if args.max_test_images is not None:
-        test_paths = test_paths[: args.max_test_images]
-    if not train_paths or not test_paths:
-        raise FileNotFoundError("Training or test JPEG files were not found")
-
-    model, head_state, model_metadata = load_frozen_trufor(
-        resolve(config["model"]["source_dir"]),
-        resolve(config["model"]["weights"]),
-        device,
-    )
     train_cache_path = output_dir / "train_features.npz"
     test_cache_path = output_dir / "test_features.npz"
-    feature_config = config["features"]
+    head_state: dict[str, torch.Tensor] | None = None
 
     if args.stage in ("features", "all"):
+        train_paths = sorted(resolve(config["data"]["train_dir"]).glob("*.jpeg"))
+        test_paths = sorted(resolve(config["data"]["test_dir"]).glob("*.jpeg"))
+        if args.max_train_images is not None:
+            train_paths = train_paths[: args.max_train_images]
+        if args.max_test_images is not None:
+            test_paths = test_paths[: args.max_test_images]
+        if not train_paths or not test_paths:
+            raise FileNotFoundError("Training or test JPEG files were not found")
+        model, head_state, model_metadata = load_frozen_trufor(
+            resolve(config["model"]["source_dir"]),
+            resolve(config["model"]["weights"]),
+            device,
+        )
+        feature_config = config["features"]
         extract_features(
             model,
             train_paths,
@@ -573,6 +570,9 @@ def main() -> None:
             args.rebuild_features,
             model_metadata,
         )
+        del model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     fold_count = int(config["train"].get("folds", 5))
     checkpoint_paths = [
@@ -580,6 +580,15 @@ def main() -> None:
         for fold in range(fold_count)
     ]
     if args.stage in ("train", "all"):
+        if head_state is None:
+            frozen_model, head_state, _ = load_frozen_trufor(
+                resolve(config["model"]["source_dir"]),
+                resolve(config["model"]["weights"]),
+                device,
+            )
+            del frozen_model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
         checkpoint_paths = train_head(
             config, train_cache_path, head_state, output_dir, device
         )

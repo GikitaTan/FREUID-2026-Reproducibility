@@ -1,0 +1,252 @@
+% Based on the optional CC0 FREUID Challenge 2026 technical-report template.
+% Build: latexmk -pdf freuid_technical_report.tex
+
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\geometry{margin=2.5cm}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black,
+}
+
+\newcommand{\teamname}{GikitaTan}
+\newcommand{\kaggleteam}{GikitaTan}
+\newcommand{\codecommit}{CODE_COMMIT_SHA}
+\newcommand{\reportdate}{July 15, 2026}
+
+\title{%
+  \textbf{The FREUID Challenge 2026}\\[0.4em]
+  \large Technical Report --- \teamname
+}
+\author{GikitaTan\\\small\url{https://github.com/GikitaTan}}
+\date{Report date: \reportdate}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We describe a single-model solution for the FREUID Challenge 2026 identity-document
+fraud-detection task. The method preserves high-resolution evidence by letterboxing
+each document to a $1536\times960$ canvas and processing a fixed $2\times3$ grid with
+an ImageNet-pre-trained ConvNeXt-Tiny backbone. Shared patch evidence is complemented
+by portrait and stripe-based text heads, followed by two-branch affine noisy-OR
+pooling and document-type calibration with a global fallback. The selected E050
+fine-tuning stage combines binary cross-entropy, a low-weight hard-pair ranking loss,
+2\% region evidence dropout, and 5\% specialized-head residual dropout. These
+training-only regularizers reduce dependence on known layouts while leaving the
+inference graph deterministic. The final single checkpoint achieved a public
+leaderboard FREUID score of 0.00286 (lower is better). No private labels, external
+fraud datasets, test-time augmentation, fold ensemble, or model ensemble were used.
+Source code, configurations, derived public document-type metadata, and an
+inference-only checkpoint are published with a frozen commit and checksum.
+\end{abstract}
+
+\noindent\textbf{Competition:} The FREUID Challenge 2026 (IJCAI-ECAI 2026)\\
+\textbf{Kaggle team:} \kaggleteam\\
+\textbf{Code:} \url{https://github.com/GikitaTan/FREUID-2026-Reproducibility}
+(commit \texttt{\codecommit})
+
+\section{Introduction}
+Identity-document fraud detection must generalize across document layouts and a
+mixture of physical, digital, generative, and print-and-capture manipulations. The
+FREUID Challenge evaluates a continuous fraud score with the FREUID metric, where
+lower values are better~\cite{freuid2026}. Directly downscaling a full document can
+erase local text, portrait, and compositing artifacts. Our approach therefore uses a
+fixed high-resolution patch representation and multiple evidence heads while
+remaining a single end-to-end model at inference.
+
+The final selection emphasized public-leaderboard evidence and robustness to unseen
+document types or forgery mechanisms. In particular, the selected regularizers force
+the common patch head to remain useful when region or specialized-head evidence is
+temporarily unavailable during training.
+
+\section{Method}
+\label{sec:method}
+
+\subsection{Preprocessing and patch representation}
+An RGB input is resized with preserved aspect ratio and letterboxed onto a white
+$1536\times960$ canvas. The canvas is divided into two rows and three columns,
+producing six $480\times512$ patches. Each patch is normalized with ImageNet channel
+statistics. Training uses weak color jitter only; inference performs deterministic
+letterboxing, cropping, tensor conversion, and normalization.
+
+\subsection{Model architecture}
+The shared feature extractor is \texttt{convnext\_tiny.fb\_in1k} from timm, initialized
+with public ImageNet-1K weights~\cite{convnext,timm}. The complete model contains
+27,822,463 parameters. A common global-average-pooling logit head evaluates every
+patch. The two left-column patches additionally use a portrait head, while the four
+remaining patches use a four-stripe text head that retains the strongest two stripe
+responses. Portrait and text region evidence is reduced to two calibrated group
+logits and fused with affine noisy-OR pooling.
+
+Five known document types receive learned portrait/text affine parameters. A sixth
+global-default entry is used for missing metadata and unseen private document types.
+This fallback is important because private data may contain layouts absent from the
+training metadata.
+
+\subsection{Training objective and procedure}
+The official 69,352 labeled training images are used. The E050 stage starts from the
+E040 checkpoint and runs 3,468 optimizer steps, approximately one half epoch, with
+batch size 10 and automatic mixed precision. AdamW uses weight decay $10^{-4}$ and a
+cosine schedule. Differential learning rates are $10^{-6}$ for the backbone and
+$5\times10^{-6}$ for existing heads and type-affine parameters.
+
+The main loss is binary cross-entropy with logits. A batch hard-pair ranking term has
+weight 0.01, hard ratio 0.5, margin 1.0, and temperature 2.0. Type-affine parameters
+receive an identity-preserving regularizer of weight 0.001. During training, 2\% of
+region logits are dropped while retaining at least one patch in each semantic group.
+Independently, a specialized portrait/text head falls back to the common head with
+5\% probability. Both mechanisms are disabled for validation and inference. The
+global random seed is 2032.
+
+\subsection{Submission score}
+The model produces one image logit. The submission label is its FP32 sigmoid
+probability, so larger values indicate greater confidence that the document is
+fraudulent. No rank conversion, temperature scaling, test-time augmentation, or
+ensemble averaging is applied to the selected submission.
+
+\section{Data}
+\label{sec:data}
+
+\subsection{Official FREUID data}
+Training uses only the official FREUID image and metadata archive. The metadata fields
+\texttt{type} and \texttt{is\_digital} were used for diagnostics; \texttt{type} also
+defines the five known calibration entries. Public document types were inferred by a
+classifier trained exclusively on official labeled training images, and the resulting
+7,821-row sidecar is included in the repository. Released private images without this
+metadata use the global-default calibration entry.
+
+\subsection{External resources}
+No external fraud dataset, pseudo-label, private label, hosted inference API, or
+manually annotated test information was used. The only external model resource is the
+public ImageNet-1K-pre-trained ConvNeXt-Tiny checkpoint distributed through timm. The
+timm software is Apache-2.0 licensed; the repository records the exact model name and
+releases the complete final state needed for inference.
+
+\subsection{Validation and model selection}
+Early experiments used stratified and document-type holdout diagnostics. The final
+continuation includes the original validation fraction in optimization, so its local
+FREUID value of 0 is an overlap diagnostic rather than an unbiased generalization
+estimate. Consequently, final model selection relied on the public leaderboard and
+mechanistic ablations. Private test labels were unavailable and were never used for
+selection or calibration.
+
+\section{Inference}
+\label{sec:inference}
+Inference uses batch size 10, eight data-loader workers, CUDA automatic mixed
+precision, and no stochastic augmentation. Images are processed in official
+\texttt{sample\_submission.csv} order. The implementation verifies unique IDs,
+complete coverage, finite values in $[0,1]$, and unchanged output order. The final
+archive contains 7,821 public and 134,997 private images, for 142,818 predictions.
+
+After installing \texttt{requirements.txt}, downloading the checkpoint release, and
+placing the official archive under \texttt{data/}, the exact command is:
+
+\begin{verbatim}
+python -m src.infer \
+  --config configs/e059_e050_released_private_inference.yaml \
+  --checkpoint reproduction_run/checkpoints/e050_inference.pt \
+  --private-test-dir data/private_test/private_test \
+  --public-metadata-csv outputs/shared/public_document_types.csv \
+  --output reproduction_run/predictions/submission.csv
+\end{verbatim}
+
+On an NVIDIA RTX 4090 24 GB GPU, complete inference took approximately 23 minutes.
+
+\section{Results}
+\label{sec:results}
+
+\begin{table}[h]
+  \centering
+  \caption{Selected single-model leaderboard results.}
+  \label{tab:results}
+  \begin{tabular}{lcl}
+    \toprule
+    Model / split & FREUID $\downarrow$ & Notes \\
+    \midrule
+    E040 public & 0.00361 & hard-pair ranking \\
+    E044c public & 0.00305 & 2\% region dropout \\
+    E047 public & 0.00300 & 2\% region dropout, new seed \\
+    E050 public & \textbf{0.00286} & selected final checkpoint \\
+    E050 local & 0.00000 & overlap diagnostic; not held out \\
+    Private & -- & labels unavailable at report time \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The E050 improvement over E044c isolates the benefit of specialized-head residual
+dropout beyond region dropout. E047 also confirmed that the 2\% region-dropout effect
+was not confined to one random seed. We did not combine checkpoints or folds in the
+selected result.
+
+\section{Reproducibility}
+\label{sec:repro}
+The public repository is licensed under MIT and the source/configuration state is
+frozen at commit \texttt{\codecommit}, tagged
+\texttt{reproducibility-code-freeze}. The inference-only release checkpoint stores
+the model state and exact checkpoint configuration; its SHA-256 checksum is recorded
+in \texttt{REPRODUCIBILITY.md}. Raw competition data and generated predictions are
+excluded from Git.
+
+The reference software stack is Python 3.12, PyTorch 2.9.0, torchvision 0.24.0,
+CUDA 12.8, cuDNN 9.10, and timm 1.0.27. Tests can be run with:
+
+\begin{verbatim}
+python -m unittest discover -s tests -q
+python -m compileall -q src tests
+\end{verbatim}
+
+The final full-test inference is deterministic at the preprocessing and model-graph
+level, although low-level CUDA kernels and mixed-precision arithmetic can introduce
+minor platform-dependent floating-point differences. The model weights, architecture,
+and training configuration remained frozen for private inference.
+
+\section{Team and contributions}
+GikitaTan performed data auditing, model and training design, experiment execution,
+inference engineering, result analysis, and report preparation.
+
+\section*{Acknowledgments}
+We thank the FREUID Challenge organizers for the dataset, evaluation platform, and
+reproducibility template.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\appendix
+\section{Final E050 hyperparameters}
+\begin{table}[h]
+  \centering
+  \small
+  \begin{tabular}{ll}
+    \toprule
+    Hyperparameter & Value \\
+    \midrule
+    Canvas / grid & $1536\times960$ / $2\times3$ \\
+    Patch size & $480\times512$ \\
+    Batch size & 10 \\
+    Maximum steps & 3,468 (approximately 0.5 epoch) \\
+    Backbone learning rate & $10^{-6}$ \\
+    Head/type learning rate & $5\times10^{-6}$ \\
+    Weight decay & $10^{-4}$ \\
+    Region dropout & 0.02 \\
+    Head residual dropout & 0.05 \\
+    Hard-pair loss weight & 0.01 \\
+    Seed & 2032 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}

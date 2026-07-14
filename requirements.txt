@@ -12,6 +12,7 @@ scikit-learn
 PyYAML
 yacs
 tqdm
+kagglehub
 
 # Optional exploration and augmentation dependencies used by future work.
 matplotlib

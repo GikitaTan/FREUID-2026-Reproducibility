@@ -117,7 +117,7 @@ def plotted_metric_values(series: pd.Series, metric: str) -> pd.Series:
     values = pd.to_numeric(series, errors="coerce").copy()
     if metric == "validation_freuid":
         positive = values[(values > 0) & np.isfinite(values)]
-        floor = min(float(positive.min()) * 0.5, 1e-12) if not positive.empty else 1e-12
+        floor = max(float(positive.min()) * 0.5, 1e-12) if not positive.empty else 1e-12
         values = values.mask(values <= 0, floor)
     return values
 
