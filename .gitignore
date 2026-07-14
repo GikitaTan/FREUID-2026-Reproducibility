@@ -47,6 +47,7 @@ __pycache__/
 *.fdb_latexmk
 *.fls
 *.out
+report/*.log
 tmp/
 
 # Local environments and editor state.
